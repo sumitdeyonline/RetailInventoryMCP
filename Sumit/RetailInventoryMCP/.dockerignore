@@ -1,0 +1,31 @@
+# Git & IDE
+.git
+.gitignore
+.gitattributes
+.vscode
+.idea
+
+# Python environments & caches
+.venv
+venv
+env
+__pycache__
+*.py[cod]
+.pytest_cache
+
+# Node modules & build artifacts
+frontend/node_modules
+frontend/dist
+
+# Secrets & local env files
+.env
+.env.*
+!.env.example
+backend/.env
+frontend/.env.local
+
+# Docs
+README.md
+IMPLEMENTATION.md
+LICENSE
+deploy/DEPLOY_INTERSERVER.md

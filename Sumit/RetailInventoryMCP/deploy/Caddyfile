@@ -1,0 +1,25 @@
+# SITE_ADDRESS defaults to :80 (works immediately on your InterServer VPS IP).
+# Set SITE_ADDRESS=yourdomain.com in .env for automatic Let's Encrypt HTTPS.
+{$SITE_ADDRESS::80} {
+    encode gzip zstd
+
+    header {
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "strict-origin-when-cross-origin"
+        -Server
+    }
+
+    # Reverse proxy /api/* -> backend:8000/* and inject API key server-side
+    # so APP_API_KEY is never exposed in the frontend JavaScript bundle.
+    handle_path /api/* {
+        reverse_proxy backend:8000 {
+            header_up X-API-Key {$APP_API_KEY}
+        }
+    }
+
+    # Serve React frontend SPA
+    handle {
+        reverse_proxy frontend:80
+    }
+}

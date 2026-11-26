@@ -1,0 +1,10 @@
+fastapi
+uvicorn[standard]
+langchain
+langgraph
+langchain-openai
+langchain-mcp-adapters
+langchain-text-splitters
+mcp
+numpy
+python-dotenv
