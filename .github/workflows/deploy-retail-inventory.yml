@@ -1,0 +1,117 @@
+name: Deploy Retail Inventory AI to InterServer VPS
+
+on:
+  push:
+    branches:
+      - master
+    paths:
+      - "Sumit/RetailInventoryMCP/**"
+      - ".github/workflows/deploy-retail-inventory.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-retail-inventory
+  cancel-in-progress: false
+
+jobs:
+  ci:
+    name: Validate Backend & Build Frontend
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check Python syntax
+        working-directory: Sumit/RetailInventoryMCP
+        run: |
+          python -m py_compile \
+            backend/main.py \
+            mcp_server/server.py \
+            mcp_server/db.py \
+            data/init_db.py \
+            data/init_rag.py
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: Sumit/RetailInventoryMCP/frontend/package-lock.json
+
+      - name: Install frontend dependencies & verify production build
+        working-directory: Sumit/RetailInventoryMCP/frontend
+        run: |
+          npm ci
+          npm run build
+
+  deploy:
+    name: Deploy to InterServer VPS
+    needs: ci
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Deploy via SSH
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_PORT: ${{ secrets.VPS_PORT || '22' }}
+          VPS_APP_DIR: ${{ secrets.VPS_APP_DIR }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          trap 'rm -f ~/.ssh/deploy_key' EXIT
+
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -p "$VPS_PORT" -H "$VPS_HOST" >> ~/.ssh/known_hosts
+
+          ssh -i ~/.ssh/deploy_key -p "$VPS_PORT" -o BatchMode=yes "${VPS_USER}@${VPS_HOST}" "bash -s" -- "$VPS_APP_DIR" <<'EOF'
+          set -euo pipefail
+          APP_DIR="$1"
+          cd "$APP_DIR"
+
+          echo "==> Pulling latest master..."
+          git fetch origin master
+          git pull --ff-only origin master
+
+          echo "==> Rebuilding and updating containers..."
+          docker compose up -d --build --remove-orphans
+
+          echo "==> Reloading Caddy..."
+          docker compose exec -T caddy caddy reload --config /etc/caddy/Caddyfile
+
+          echo "==> Pruning dangling images..."
+          docker image prune -f
+
+          echo "==> Waiting for backend + MCP agent readiness..."
+          for i in $(seq 1 20); do
+            if docker compose exec -T backend python -c "import urllib.request, json, sys; r=json.loads(urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3).read()); sys.exit(0 if r.get('agent_ready') else 1)"; then
+              echo "Backend is healthy and MCP agent is ready."
+              break
+            fi
+            if [ "$i" -eq 20 ]; then
+              echo "ERROR: Backend failed readiness check."
+              docker compose logs --tail=50 backend
+              exit 1
+            fi
+            sleep 3
+          done
+
+          docker compose ps
+          EOF
+
+      - name: Verify Public HTTPS Health Endpoint
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+        run: |
+          set -euo pipefail
+          curl -fsS --retry 5 --retry-delay 3 "https://${VPS_HOST}/api/health" \
+            | python3 -c "import json, sys; d=json.load(sys.stdin); assert d.get('agent_ready') is True, d; print('Verified:', d)"
