@@ -4,6 +4,7 @@ import contextlib
 from fastapi import FastAPI, HTTPException, Security, Depends
 from fastapi.security import APIKeyHeader
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
 
@@ -12,6 +13,13 @@ from langgraph.prebuilt import create_react_agent
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from langchain_mcp_adapters.tools import load_mcp_tools
+
+# Ensure project root is on sys.path so we can mount the MCP Streamable HTTP app
+_root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _root_dir not in sys.path:
+    sys.path.insert(0, _root_dir)
+
+from mcp_server.server import mcp as mcp_server_instance
 
 load_dotenv()
 
@@ -80,7 +88,8 @@ GUIDELINES:
     llm = ChatOpenAI(model="gpt-4o-mini")
     _agent = create_react_agent(llm, tools=mcp_tools, prompt=system_prompt)
 
-    yield
+    async with mcp_server_instance.session_manager.run():
+        yield
 
     # Cleanup
     if _mcp_session:
@@ -112,6 +121,24 @@ async def health_check():
         "agent_ready": _agent is not None,
     }
 
+@app.get("/tools")
+async def list_tools(api_key: str = Depends(get_api_key)):
+    if not _mcp_session:
+        raise HTTPException(status_code=503, detail="MCP session is initializing")
+    result = await _mcp_session.list_tools()
+    return {
+        "mcp_endpoint": "/mcp",
+        "transport": "streamable-http",
+        "tools": [
+            {
+                "name": tool.name,
+                "description": tool.description,
+                "inputSchema": tool.inputSchema,
+            }
+            for tool in result.tools
+        ],
+    }
+
 @app.post("/chat")
 async def chat_endpoint(request: ChatRequest, api_key: str = Depends(get_api_key)):
     if not _agent:
@@ -124,6 +151,41 @@ async def chat_endpoint(request: ChatRequest, api_key: str = Depends(get_api_key
     except Exception as e:
         print(f"Error during agent invocation: {e}")
         return {"response": "I encountered an internal error while processing your request. Please try again later."}
+
+
+class MCPAuthASGIWrapper:
+    """Require X-API-Key or Authorization: Bearer <APP_API_KEY> on /mcp requests."""
+
+    def __init__(self, asgi_app):
+        self.asgi_app = asgi_app
+
+    async def __call__(self, scope, receive, send):
+        if (
+            scope["type"] == "http"
+            and scope.get("method") != "OPTIONS"
+            and scope.get("path", "").startswith("/mcp")
+        ):
+            headers = {k.lower(): v.decode("latin-1") for k, v in scope.get("headers", [])}
+            expected_key = os.environ.get("APP_API_KEY")
+            provided_key = headers.get(b"x-api-key")
+            if not provided_key:
+                auth_header = headers.get(b"authorization", "")
+                if auth_header.lower().startswith("bearer "):
+                    provided_key = auth_header[7:].strip()
+
+            if not expected_key or provided_key != expected_key:
+                response = JSONResponse(
+                    status_code=401,
+                    content={"detail": "Invalid or missing API Key. Provide X-API-Key or Authorization: Bearer <APP_API_KEY>."},
+                )
+                await response(scope, receive, send)
+                return
+
+        await self.asgi_app(scope, receive, send)
+
+
+# Mount MCP Streamable HTTP app at root so POST /mcp works directly without 307 redirects
+app.mount("/", MCPAuthASGIWrapper(mcp_server_instance.streamable_http_app()))
 
 if __name__ == "__main__":
     import uvicorn

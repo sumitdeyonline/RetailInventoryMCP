@@ -4,12 +4,27 @@ import os
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from mcp.server.fastmcp import FastMCP
+try:
+    from mcp.server.transport_security import TransportSecuritySettings
+except ImportError:
+    TransportSecuritySettings = None
 from langchain_core.vectorstores import InMemoryVectorStore
 from langchain_openai import OpenAIEmbeddings
 import mcp_server.db as db
 
-# Initialize FastMCP server
-mcp = FastMCP("RetailInventory")
+# Initialize FastMCP server (supports both stdio subprocess and Streamable HTTP at /mcp)
+_mcp_kwargs = {
+    "stateless_http": True,
+    "json_response": True,
+    "streamable_http_path": "/mcp",
+}
+if TransportSecuritySettings is not None:
+    # Caddy enforces HTTPS + exact Host + API-key auth at the reverse proxy layer
+    _mcp_kwargs["transport_security"] = TransportSecuritySettings(
+        enable_dns_rebinding_protection=False
+    )
+
+mcp = FastMCP("RetailInventory", **_mcp_kwargs)
 
 # Initialize InMemoryVectorStore for RAG
 try:

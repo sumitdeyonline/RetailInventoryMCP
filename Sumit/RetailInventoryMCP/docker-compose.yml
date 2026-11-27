@@ -8,7 +8,7 @@ services:
       - "443:443"
       - "443:443/udp"
     environment:
-      - SITE_ADDRESS=${SITE_ADDRESS:-:80}
+      - SITE_HOST=${SITE_HOST:?SITE_HOST (e.g. your VPS public IP or domain) is required in .env}
       - APP_API_KEY=${APP_API_KEY:?APP_API_KEY is required in .env}
     volumes:
       - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro

@@ -1,13 +1,39 @@
-# SITE_ADDRESS defaults to :80 (works immediately on your InterServer VPS IP).
-# Set SITE_ADDRESS=yourdomain.com in .env for automatic Let's Encrypt HTTPS.
-{$SITE_ADDRESS::80} {
+# Global options:
+# Browsers/curl do not send TLS SNI when connecting to a raw IP address.
+# Inside Docker bridge networking, Caddy sees the container IP (172.x.x.x)
+# instead of the public VPS IP, so default_sni tells Caddy which cert to serve.
+{
+    default_sni {$SITE_HOST}
+}
+
+# Force all HTTP traffic to HTTPS (308 preserves request method; ACME http-01
+# challenges on /.well-known/acme-challenge/* are still handled automatically by Caddy).
+http://{$SITE_HOST} {
+    redir https://{$SITE_HOST}{uri} 308
+}
+
+https://{$SITE_HOST} {
+    tls {
+        issuer acme {
+            dir https://acme-v02.api.letsencrypt.org/directory
+            profile shortlived
+            disable_tlsalpn_challenge
+        }
+    }
+
     encode gzip zstd
 
     header {
+        Strict-Transport-Security "max-age=31536000"
         X-Content-Type-Options "nosniff"
         X-Frame-Options "DENY"
         Referrer-Policy "strict-origin-when-cross-origin"
         -Server
+    }
+
+    # Standard MCP Streamable HTTP endpoint (clients must supply X-API-Key or Bearer token)
+    handle /mcp* {
+        reverse_proxy backend:8000
     }
 
     # Reverse proxy /api/* -> backend:8000/* and inject API key server-side
