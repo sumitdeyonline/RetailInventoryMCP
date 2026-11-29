@@ -299,7 +299,7 @@ function App() {
       <aside className="sidebar" aria-label="Recent Searches">
         <div className="sidebar-header">
           <div className="sidebar-title">
-            <Clock size={18} color="#60a5fa" />
+            <Clock size={18} color="#2563eb" />
             <h2>Recent Searches</h2>
           </div>
           {sessions.length > 0 && (
@@ -389,7 +389,7 @@ function App() {
             >
               <PanelLeft size={18} />
             </button>
-            <Store size={24} color="#60a5fa" />
+            <Store size={24} color="#2563eb" />
             <div className="chat-header-titles">
               <h1>Retail Inventory AI</h1>
               <span className="session-subtitle" title={`Session ID: ${activeSession.id}`}>
