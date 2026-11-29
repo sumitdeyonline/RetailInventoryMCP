@@ -1,171 +1,139 @@
 # Retail Inventory Assistant - Implementation Details
 
-This document outlines the technical implementation of the Retail Inventory Assistant, detailing the architecture, data flow, and specific technologies used across the stack.
+This document outlines the technical implementation of the Retail Inventory Assistant, detailing the application architecture, MCP transport design, security model, Docker production deployment on an InterServer Linux VPS, and GitHub Actions CI/CD pipeline.
 
 ## System Architecture
 
-The application is built using a modern decoupled architecture consisting of three main layers:
+The application is built using a decoupled architecture with four layers in production:
 
-1. **Frontend (React)**: Handles user interaction and presents a chat interface.
-2. **Backend (FastAPI + LangGraph)**: Serves as the middle tier, exposing APIs and orchestrating the AI logic.
-3. **Model Context Protocol (MCP) Server**: Provides standardized access to the underlying SQLite database.
+1. **Edge Reverse Proxy (Caddy 2)**: Handles public HTTPS (port `443`), automatic Let's Encrypt TLS certificates (including `shortlived` IP certificates), `308` HTTP→HTTPS redirects (port `80`), HSTS/security headers, and server-side `X-API-Key` injection for `/api/*`.
+2. **Frontend (React + Vite → Nginx)**: Serves the compiled SPA static bundle over the private Docker bridge network (`retail-net`).
+3. **Backend (FastAPI + LangGraph)**: Orchestrates the ReAct AI agent, exposes REST endpoints (`/chat`, `/tools`, `/health`), and mounts the authenticated MCP Streamable HTTP endpoint (`/mcp`).
+4. **Model Context Protocol (MCP) Server + Data Layer**: Provides standardized tool access to SQLite (`data/inventory.db`) and the RAG vector store (`data/vector_store.json`) over both internal `stdio` and external Streamable HTTP.
 
 ```mermaid
-graph TD
-    A[User / React UI] -->|HTTP POST /chat| B(FastAPI Backend)
-    B -->|Invokes| C{LangGraph Agent}
-    C -->|Uses| D[OpenAI / LLM]
-    C -->|Tool Calls via stdio| E[MCP Server]
-    E -->|SQL Queries| F[(SQLite Database)]
+flowchart TB
+    User["End User Browser"]
+    ExtMCP["External MCP Clients<br/>(Inspector · Cursor · Claude · curl)"]
+
+    subgraph Edge["Caddy 2 Reverse Proxy (Ports 80 / 443)"]
+        Caddy["HTTPS Termination · 308 Redirect · HSTS"]
+    end
+
+    subgraph Internal["Private Docker Network (retail-net)"]
+        FE["React SPA<br/>(nginx:1.27-alpine · :80)"]
+        subgraph BE["FastAPI Container (python:3.12-slim · :8000)"]
+            API["FastAPI + Uvicorn (1 worker)<br/>/chat · /tools · /health"]
+            MCPHttp["Mounted MCP Streamable HTTP<br/>/mcp (MCPAuthASGIWrapper)"]
+            Agent["LangGraph ReAct Agent"]
+            MCPSub["MCP Subprocess (stdio)<br/>mcp_server/server.py"]
+            API --> Agent
+            Agent <-->|"JSON-RPC over stdio"| MCPSub
+        end
+    end
+
+    DB[("SQLite (inventory.db)<br/>+ RAG (vector_store.json)")]
+    LLM["OpenAI API<br/>gpt-4o-mini · text-embedding-3-small"]
+
+    User -->|"HTTPS"| Caddy
+    ExtMCP -->|"HTTPS /mcp + API Key"| Caddy
+    Caddy -->|"/"| FE
+    Caddy -->|"/api/* -> /* (+ X-API-Key)"| API
+    Caddy -->|"/mcp*"| MCPHttp
+    MCPSub <--> DB
+    MCPHttp <--> DB
+    Agent --> LLM
+    MCPSub --> LLM
+    MCPHttp --> LLM
 ```
-
-## 1. Frontend Implementation
-
-- **Framework**: Built with React and initialized via Vite.
-- **Styling**: Uses Vanilla CSS with CSS variables to ensure high performance while delivering a premium aesthetic (glassmorphism, dark mode, micro-animations).
-- **Logic**: The `App.jsx` component maintains the chat state (array of messages) and handles the asynchronous API calls to the backend via the native `fetch` API. It includes auto-scrolling to the latest message, handles loading states during AI generation, and securely injects the `X-API-Key` header into outgoing requests.
-
-## 2. Backend Orchestration (FastAPI & LangGraph)
-
-The backend acts as the bridge between the frontend and the AI ecosystem.
-
-- **FastAPI**: Provides a lightweight web server handling CORS and exposing the `POST /chat` endpoint.
-- **Lifecycle Management**: Upon startup, the FastAPI app automatically spawns the `mcp_server/server.py` as a subprocess using `mcp.client.stdio.stdio_client`. It maintains this connection throughout the application lifecycle.
-- **LangGraph**: 
-  - We use `create_react_agent` to instantiate an agent powered by an OpenAI model (e.g., `gpt-4o-mini`).
-  - Tools are dynamically loaded from the MCP server using `langchain_mcp_adapters.tools.load_mcp_tools`. This means if the MCP server adds a new tool, the LangGraph agent automatically inherits it without backend code changes.
-
-## 3. Model Context Protocol (MCP) Server
-
-The MCP server is the dedicated data access layer.
-
-- **FastMCP SDK**: We utilize the `fastmcp` library to quickly expose Python functions as standardized tools.
-- **RAG Architecture**: The server initializes an `InMemoryVectorStore` from a local JSON file (`data/vector_store.json`), allowing the AI to search unstructured knowledge (markdown documents) using `OpenAIEmbeddings` and cosine similarity via `numpy`.
-- **Exposed Tools**:
-  1. `inventory.get_stock(product_id: str)`: Returns specific stock levels for a known product ID.
-  2. `inventory.product_search(query: str)`: Performs a `LIKE` query against the SQLite database to find products matching the name or category.
-  3. `search_knowledge_base(query: str)`: Executes a similarity search against the vector store to retrieve policy and product information.
-  4. `forecast_demand(product_id: str)`: Computes a 30-day unit demand forecast utilizing historical sales (`sales_last_30d`) and trend multipliers (`seasonality_index`).
-  5. `optimize_price(product_id: str)`: Recommends price adjustments (discounts or markups) by comparing current `stock_quantity` against forecasted demand, bounded by `cost_price` and `competitor_price_avg`.
-- **Transport**: The server communicates via standard input/output (`stdio`), making it incredibly secure and easy to spawn locally.
-
-## 4. Data Layer
-
-- **Database**: SQLite (`data/inventory.db`).
-- **Schema**: A single `products` table augmented for advanced forecasting:
-  - `id` (TEXT, Primary Key)
-  - `name` (TEXT)
-  - `category` (TEXT)
-  - `stock_quantity` (INTEGER)
-  - `price` (REAL)
-  - `cost_price` (REAL) - Base acquisition cost
-  - `sales_last_30d` (INTEGER) - Historical sales volume
-  - `seasonality_index` (REAL) - Multiplier for demand trends
-  - `competitor_price_avg` (REAL) - Market average price
-- **Initialization**: The `init_db.py` script reads from a mock `inventory.csv` file to populate the local database.
-
-## Security & Environment
-
-- **API Keys**: Sensitive credentials like `OPENAI_API_KEY` and the newly implemented `APP_API_KEY` are managed via standard `.env` files and `python-dotenv`, ensuring they are never hardcoded into the repository.
-- **API Key Authentication**: The FastAPI backend is secured using the `APIKeyHeader` dependency. It rejects any request to `/chat` that does not contain a valid `X-API-Key` header, preventing unauthorized LLM usage.
-- **CORS Hardening**: FastAPI is explicitly configured to only allow Cross-Origin Resource Sharing from the frontend origin (`http://localhost:5173`), dropping wildcard permissions.
 
 ---
 
-## 5. Google Cloud Platform (GCP) Implementation Strategy
+## 1. Frontend Implementation
 
-To transition this application from a local development environment to a production-ready Google Cloud deployment, the following architecture and services are recommended:
+- **Framework**: React 19 initialized via Vite (`frontend/`).
+- **Styling**: Vanilla CSS with CSS variables (dark mode, glassmorphism, micro-animations).
+- **API Integration**: [frontend/src/App.jsx](frontend/src/App.jsx) calls `import.meta.env.VITE_API_URL || '/api/chat'` via native `fetch` and only attaches `X-API-Key` when `VITE_APP_API_KEY` is explicitly defined (local development). In production behind Caddy, same-origin `/api/chat` requests avoid CORS issues and never leak `APP_API_KEY` into the browser JS bundle.
+- **Dev Proxy & Production Container**:
+  - [frontend/vite.config.js](frontend/vite.config.js) proxies `/api/*` → `http://localhost:8000/*` during local `npm run dev`.
+  - [frontend/Dockerfile](frontend/Dockerfile) builds static assets in `node:22-alpine` and serves them in `nginx:1.27-alpine` using [frontend/nginx.conf](frontend/nginx.conf) (SPA fallback + `/nginx-health` healthcheck).
 
-### Architecture Overview
+---
 
-```mermaid
-graph TD
-    A[End User] -->|HTTPS| B(Firebase Hosting / Cloud CDN)
-    B -->|Serves| C[React Frontend]
-    C -->|API Calls| D(Cloud Run)
-    D -->|Hosts| E[FastAPI + LangGraph + MCP Server]
-    D -->|Reads Secrets| F[Google Secret Manager]
-    E -->|SQL Queries| G[(Cloud SQL - PostgreSQL/SQLite)]
-```
+## 2. Backend Orchestration (FastAPI & LangGraph)
 
-### Component Breakdown
+- **FastAPI Endpoints** ([backend/main.py](backend/main.py)):
+  - `GET /health` — Returns `{"status": "ok"|"initializing", "agent_ready": bool}` for Docker `HEALTHCHECK` and CI/CD verification.
+  - `GET /tools` — Protected by `X-API-Key`; returns a JSON list of all MCP tools and input schemas discovered via the active MCP session.
+  - `POST /chat` — Protected by `X-API-Key`; validates input (`max_length=500`) and invokes the LangGraph agent.
+  - `POST /mcp` — Mounted at `/` via `MCPAuthASGIWrapper(mcp_server_instance.streamable_http_app())` so `/mcp` responds directly without `307` trailing-slash redirects.
+- **Lifecycle Management**:
+  - Spawns `mcp_server/server.py` using `sys.executable` (works identically in local `.venv` and inside Docker containers) over `mcp.client.stdio.stdio_client`.
+  - Runs `mcp_server_instance.session_manager.run()` inside FastAPI's `lifespan` context so the mounted Streamable HTTP MCP endpoint shares the application lifecycle cleanly.
+- **LangGraph Agent**:
+  - Uses `create_react_agent` with `ChatOpenAI(model="gpt-4o-mini")` and dynamically loads tools via `langchain_mcp_adapters.tools.load_mcp_tools`.
+- **Container Entrypoint** ([backend/entrypoint.sh](backend/entrypoint.sh)):
+  - Auto-initializes `data/inventory.db` via `init_db.py` and `data/vector_store.json` via `init_rag.py` if missing on first boot, then starts `uvicorn backend.main:app --host 0.0.0.0 --port 8000 --workers 1`.
 
-1. **Frontend Hosting (Firebase Hosting or Cloud Storage + CDN)**
-   - Build the Vite React app for production (`npm run build`).
-   - Deploy the static assets (`dist/`) to Firebase Hosting or a Google Cloud Storage bucket fronted by Cloud CDN for low-latency global access.
+---
 
-2. **Backend API & MCP Server (Google Cloud Run)**
-   - **Containerization**: Create a `Dockerfile` in the root directory that installs the Python dependencies, copies the `backend/` and `mcp_server/` directories, and starts the FastAPI server using Uvicorn.
-   - **Deployment**: Deploy the Docker container to **Google Cloud Run**, a fully managed, serverless execution environment that auto-scales based on traffic.
-   - **Concurrency**: Cloud Run handles multiple concurrent requests, ensuring the LangGraph agent and MCP tools can operate efficiently.
+## 3. Model Context Protocol (MCP) Server
 
-3. **Data Layer Migration (Cloud SQL)**
-   - **Limitation of Local SQLite**: Cloud Run container instances are stateless and ephemeral. Any writes to a local SQLite database inside the container will be lost upon restart.
-   - **Solution**: Migrate the inventory data to **Cloud SQL** (PostgreSQL or MySQL).
-   - **Implementation**: Update `mcp_server/db.py` to connect to the Cloud SQL instance using the Cloud SQL Python Connector.
+- **Official MCP Python SDK**: Uses `mcp.server.fastmcp.FastMCP` ([mcp_server/server.py](mcp_server/server.py)).
+- **Dual Transport Support**:
+  - **`stdio`**: Used when spawned as a child process by `backend/main.py` or inspected locally with `@modelcontextprotocol/inspector`. Warnings are printed to `sys.stderr` so JSON-RPC `stdout` framing is never corrupted.
+  - **Streamable HTTP (`/mcp`)**: Configured with `stateless_http=True`, `json_response=True`, and `streamable_http_path="/mcp"` so external HTTP MCP clients and `curl` can call `tools/list` and `tools/call` without sticky session state. DNS rebinding protection in `TransportSecuritySettings` is disabled at the SDK layer because Caddy enforces HTTPS, exact host routing, and API-key auth at the edge.
+- **RAG Architecture**: Loads `data/vector_store.json` into `InMemoryVectorStore` with `OpenAIEmbeddings(model="text-embedding-3-small")` and cosine similarity via `numpy`.
+- **Exposed Tools**:
+  1. `get_stock(product_id: str)` — Returns current stock level and price for a product ID.
+  2. `product_search(query: str)` — Performs a SQL `LIKE` search against product names and categories.
+  3. `search_knowledge_base(query: str)` — Semantic similarity search (`k=3`) across markdown docs (`data/docs/`).
+  4. `forecast_demand(product_id: str)` — Computes a 30-day demand forecast (`sales_last_30d * seasonality_index`).
+  5. `optimize_price(product_id: str)` — Recommends clearance/mild discounts, hold, or mild/premium markups by comparing `stock_quantity` against forecasted demand, bounded by `cost_price` and `competitor_price_avg`.
 
-4. **Secrets Management (Google Secret Manager)**
-   - Store sensitive keys, such as the `OPENAI_API_KEY` and database credentials, in **Google Secret Manager**.
-   - Cloud Run natively integrates with Secret Manager to inject these secrets into the container as environment variables at runtime.
+---
 
-### Step-by-Step Deployment Instructions
+## 4. Data Layer
 
-#### 1. Setup Google Cloud CLI
-Ensure you have the `gcloud` CLI installed and authenticated:
-```bash
-gcloud auth login
-gcloud config set project YOUR_PROJECT_ID
-```
+- **SQLite Database**: `data/inventory.db` (persisted via `./data:/app/data` host bind mount in Docker).
+- **Schema (`products` table)**:
+  - `id` (TEXT, Primary Key), `name` (TEXT), `category` (TEXT)
+  - `stock_quantity` (INTEGER), `price` (REAL), `cost_price` (REAL)
+  - `sales_last_30d` (INTEGER), `seasonality_index` (REAL), `competitor_price_avg` (REAL)
+- **Initialization**: `data/init_db.py` loads `data/inventory.csv`; `data/init_rag.py` chunks `data/docs/*.md` and saves embeddings to `data/vector_store.json`.
 
-#### 2. Deploy Frontend to Firebase Hosting
-```bash
-# Install Firebase CLI
-npm install -g firebase-tools
-firebase login
+---
 
-# Initialize Firebase in your frontend directory
-cd frontend
-firebase init hosting
-# (Select your project and set the public directory to 'dist')
+## 5. Security & Environment
 
-# Build and Deploy
-npm run build
-firebase deploy --only hosting
-```
+- **Secrets Management**: `OPENAI_API_KEY` and `APP_API_KEY` live strictly in `.env` (`chmod 600`, excluded from Git and `.dockerignore`) and are never baked into Docker images or frontend JS.
+- **Layered API Authentication**:
+  - Web UI calls `/api/*` → Caddy strips `/api` and injects `X-API-Key` server-side before forwarding to internal `backend:8000`.
+  - External MCP calls `/mcp` → Caddy forwards client headers directly; `MCPAuthASGIWrapper` enforces `X-API-Key` or `Authorization: Bearer <APP_API_KEY>` (allowing CORS preflight `OPTIONS` through).
+- **Transport Security**:
+  - Caddy (`deploy/Caddyfile`) enforces `308` HTTP→HTTPS redirects, `Strict-Transport-Security` (HSTS), `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, and `Referrer-Policy`.
+  - Supports Let's Encrypt `shortlived` certificates directly on a public IP (`default_sni {$SITE_HOST}` + `disable_tlsalpn_challenge`) as well as standard domain certificates.
+- **Container & Host Hardening**:
+  - `retail-backend` runs as non-root `appuser` (UID `1000`).
+  - Only ports `22`, `80`, and `443` are open in UFW; `frontend` and `backend` are unreachable directly from the internet.
+  - `CORS_ORIGINS` is explicitly configured via environment variable rather than wildcards.
 
-#### 3. Containerize the Backend
-Create a `Dockerfile` in your root directory for the FastAPI/MCP backend:
-```dockerfile
-FROM python:3.13-slim
+---
 
-WORKDIR /app
-COPY requirements.txt .
-COPY backend/requirements.txt backend/
-RUN pip install -r requirements.txt -r backend/requirements.txt
+## 6. Production Deployment (InterServer VPS + Docker + GitHub Actions)
 
-COPY . .
+- **Docker Stack** ([docker-compose.yml](docker-compose.yml)): Orchestrates `retail-caddy`, `retail-frontend`, and `retail-backend` with `depends_on: condition: service_healthy`, memory limits, and `json-file` log rotation. Full setup instructions are in [deploy/DEPLOY_INTERSERVER.md](deploy/DEPLOY_INTERSERVER.md).
+- **Automated CI/CD** (`.github/workflows/deploy-retail-inventory.yml` at repo root):
+  - Triggers on pushes to `master` modifying `Sumit/RetailInventoryMCP/**` (or manual `workflow_dispatch`).
+  - **CI Job**: Validates Python syntax (`py_compile`) and frontend build (`npm ci && npm run build`).
+  - **Deploy Job**: SSHes into the InterServer VPS using a dedicated Ed25519 deploy key (`VPS_SSH_KEY`), pulls `master` via a read-only GitHub Deploy Key, rebuilds containers (`docker compose up -d --build --remove-orphans`), reloads Caddy, prunes dangling images, and verifies `https://<VPS_HOST>/api/health` returns `"agent_ready": true`.
+  - Full setup instructions are in [deploy/CICD_SETUP.md](deploy/CICD_SETUP.md).
 
-# Expose FastAPI port
-EXPOSE 8000
+---
 
-# Start Uvicorn
-CMD ["uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8000"]
-```
+## 7. Alternative Cloud Strategy (Google Cloud Platform)
 
-#### 4. Deploy Backend to Google Cloud Run
-Push the code to Cloud Run directly using source deployment:
-```bash
-# Add your secret to Google Secret Manager
-echo -n "sk-proj-YOUR_API_KEY" | gcloud secrets create OPENAI_API_KEY \
-    --data-file=- \
-    --replication-policy="automatic"
-
-# Deploy to Cloud Run
-gcloud run deploy retail-inventory-backend \
-    --source . \
-    --region us-central1 \
-    --allow-unauthenticated \
-    --set-secrets="OPENAI_API_KEY=OPENAI_API_KEY:latest"
-```
-
-Once deployed, Google Cloud Run will provide you with a secure `https://` URL. You must update your React frontend (`frontend/src/App.jsx`) to point all API requests to this new backend URL instead of `localhost:8000`, rebuild the frontend, and redeploy to Firebase.
+If you later migrate from a single VPS to managed serverless infrastructure on GCP:
+- **Frontend**: Host compiled Vite static assets (`frontend/dist/`) on Firebase Hosting or Cloud Storage + Cloud CDN.
+- **Backend + MCP**: Deploy `backend/Dockerfile` to **Cloud Run**, storing `OPENAI_API_KEY` and `APP_API_KEY` in **Google Secret Manager**.
+- **Data Layer**: Migrate SQLite (`mcp_server/db.py`) to **Cloud SQL (PostgreSQL)** and store RAG embeddings in pgvector or Cloud Storage so stateless Cloud Run instances can scale horizontally.

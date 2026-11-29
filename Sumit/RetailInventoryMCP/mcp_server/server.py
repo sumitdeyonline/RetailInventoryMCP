@@ -1,5 +1,6 @@
 import sys
 import os
+import re
 # Add the project root to sys.path so we can import mcp_server.db
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -11,6 +12,25 @@ except ImportError:
 from langchain_core.vectorstores import InMemoryVectorStore
 from langchain_openai import OpenAIEmbeddings
 import mcp_server.db as db
+
+_PRODUCT_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+_MAX_QUERY_LENGTH = 200
+
+
+def _validate_product_id(product_id: str) -> tuple[str, str | None]:
+    cleaned = (product_id or "").strip()
+    if not cleaned or not _PRODUCT_ID_PATTERN.match(cleaned):
+        return "", "Invalid product ID format. Expected an alphanumeric ID (e.g., P1001)."
+    return cleaned, None
+
+
+def _validate_query(query: str) -> tuple[str, str | None]:
+    cleaned = (query or "").strip()
+    if not cleaned:
+        return "", "Search query cannot be empty."
+    if len(cleaned) > _MAX_QUERY_LENGTH:
+        return "", f"Search query is too long (max {_MAX_QUERY_LENGTH} characters)."
+    return cleaned, None
 
 # Initialize FastMCP server (supports both stdio subprocess and Streamable HTTP at /mcp)
 _mcp_kwargs = {
@@ -50,11 +70,15 @@ def get_stock(product_id: str) -> str:
     Returns:
         A string describing the current stock level and price, or an error message if not found.
     """
-    product = db.get_stock_by_id(product_id)
+    cleaned_id, error = _validate_product_id(product_id)
+    if error:
+        return error
+
+    product = db.get_stock_by_id(cleaned_id)
     if product:
         return f"Product '{product['name']}' (ID: {product['id']}) has {product['stock_quantity']} units in stock. Price: ${product['price']:.2f}."
     else:
-        return f"Product with ID '{product_id}' not found."
+        return f"Product with ID '{cleaned_id}' not found."
 
 @mcp.tool()
 def product_search(query: str) -> str:
@@ -67,10 +91,14 @@ def product_search(query: str) -> str:
     Returns:
         A string listing matching products with their stock and prices.
     """
-    results = db.search_products(query)
+    cleaned_query, error = _validate_query(query)
+    if error:
+        return error
+
+    results = db.search_products(cleaned_query)
     
     if not results:
-        return f"No products found matching '{query}'."
+        return f"No products found matching '{cleaned_query}'."
     
     response_lines = [f"Found {len(results)} matching product(s):"]
     for p in results:
@@ -92,13 +120,17 @@ def search_knowledge_base(query: str) -> str:
     Returns:
         A string containing relevant context snippets from the knowledge base.
     """
+    cleaned_query, error = _validate_query(query)
+    if error:
+        return error
+
     if not vector_store:
         return "Knowledge base is currently unavailable."
         
     try:
-        results = vector_store.similarity_search(query, k=3)
+        results = vector_store.similarity_search(cleaned_query, k=3)
         if not results:
-            return f"No relevant documents found for '{query}'."
+            return f"No relevant documents found for '{cleaned_query}'."
             
         response_lines = [f"Found {len(results)} relevant documents:"]
         for i, doc in enumerate(results):
@@ -123,9 +155,13 @@ def forecast_demand(product_id: str) -> str:
     Returns:
         A string containing the forecasted demand and trend.
     """
-    product = db.get_stock_by_id(product_id)
+    cleaned_id, error = _validate_product_id(product_id)
+    if error:
+        return error
+
+    product = db.get_stock_by_id(cleaned_id)
     if not product:
-        return f"Product with ID '{product_id}' not found."
+        return f"Product with ID '{cleaned_id}' not found."
     
     # Forecast = sales_last_30d * seasonality_index
     forecast = int(product['sales_last_30d'] * product['seasonality_index'])
@@ -150,9 +186,13 @@ def optimize_price(product_id: str) -> str:
     Returns:
         A string containing the pricing recommendation and reasoning.
     """
-    product = db.get_stock_by_id(product_id)
+    cleaned_id, error = _validate_product_id(product_id)
+    if error:
+        return error
+
+    product = db.get_stock_by_id(cleaned_id)
     if not product:
-        return f"Product with ID '{product_id}' not found."
+        return f"Product with ID '{cleaned_id}' not found."
         
     forecast = int(product['sales_last_30d'] * product['seasonality_index'])
     stock = product['stock_quantity']

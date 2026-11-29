@@ -1,94 +1,110 @@
 # Retail Inventory AI Assistant
 
-A full-stack, AI-powered Retail Inventory Assistant using a React frontend, a FastAPI/LangGraph backend, and a Model Context Protocol (MCP) server. It includes advanced capabilities like **Demand Forecasting**, **Price Optimization**, and **Knowledge Base Search (RAG)**.
+A full-stack, AI-powered Retail Inventory Assistant built with a **React (Vite)** frontend, a **FastAPI + LangGraph** backend, and a **Model Context Protocol (MCP)** server with **Demand Forecasting**, **Price Optimization**, and **Knowledge Base Search (RAG)**. Containerized with Docker Compose, fronted by **Caddy 2 (automatic HTTPS)**, and deployed automatically to an InterServer Linux VPS via **GitHub Actions**.
 
 ## Project Structure
 
-- **`frontend/`**: A React application (built with Vite) providing a premium, dynamic chat UI.
-- **`backend/`**: A FastAPI service that uses LangGraph to orchestrate an AI agent. It seamlessly integrates with the MCP server to dynamically invoke your custom inventory tools.
-- **`mcp_server/`**: The core MCP server implementation (`server.py`) and database helper methods (`db.py`).
-- **`data/`**: Contains mock inventory data (`inventory.csv`), the SQLite database (`inventory.db`), and the database initialization script (`init_db.py`).
+- **`frontend/`**: React + Vite chat UI with multi-stage Docker build (`node:22-alpine` → `nginx:1.27-alpine`).
+- **`backend/`**: FastAPI + LangGraph orchestrator exposing `/chat`, `/health`, `/tools`, and the mounted MCP Streamable HTTP endpoint (`/mcp`).
+- **`mcp_server/`**: FastMCP server (`server.py`) and SQLite helper (`db.py`) supporting both `stdio` (for the internal LangGraph subprocess) and Streamable HTTP (`/mcp`).
+- **`data/`**: Mock inventory CSV (`inventory.csv`), SQLite database (`inventory.db`), knowledge base markdown docs (`docs/`), precomputed RAG embeddings (`vector_store.json`), and initialization scripts (`init_db.py`, `init_rag.py`).
+- **`deploy/`**: Reverse proxy config (`Caddyfile`), InterServer deployment runbook ([DEPLOY_INTERSERVER.md](deploy/DEPLOY_INTERSERVER.md)), and automated CI/CD setup ([CICD_SETUP.md](deploy/CICD_SETUP.md)).
+- **`docker-compose.yml` & `.env.example`**: Production multi-container stack (`caddy`, `frontend`, `backend`).
+- **`.github/workflows/deploy-retail-inventory.yml`** *(at repository root)*: Automated CI checks + SSH deployment to InterServer VPS on push to `master`.
 
 ---
 
-## 1. Initial Setup
+## Exposed MCP Tools
 
-Before running anything, make sure you have initialized the mock inventory database. From the root of the project:
+1. `get_stock(product_id)` — Current stock quantity and price for a product ID.
+2. `product_search(query)` — Search products by name or category.
+3. `search_knowledge_base(query)` — Semantic RAG search across store policies and product specs (`data/docs/`).
+4. `forecast_demand(product_id)` — 30-day demand forecast based on historical sales and seasonality index.
+5. `optimize_price(product_id)` — Dynamic discount/markup recommendation bounded by cost and competitor pricing.
+
+---
+
+## Option 1: Production Deployment (Docker on InterServer Linux VPS)
+
+The production stack runs behind **Caddy 2** with automatic Let's Encrypt HTTPS (supporting both public IP addresses via the `shortlived` ACME profile and custom domains), `308` HTTP→HTTPS redirects, and HSTS.
+
+1. Copy `.env.example` to `.env` and fill in `OPENAI_API_KEY`, `APP_API_KEY`, `SITE_HOST` (bare public IP or domain), and `CORS_ORIGINS`.
+2. Start the stack:
+   ```bash
+   docker compose up -d --build
+   ```
+3. Verify health & tools:
+   ```bash
+   curl https://<YOUR_SITE_HOST>/api/health
+   curl https://<YOUR_SITE_HOST>/api/tools
+   ```
+
+For full VPS provisioning, UFW firewall setup, HTTPS on a bare IP, and Day-2 operations, see [deploy/DEPLOY_INTERSERVER.md](deploy/DEPLOY_INTERSERVER.md).
+For automated GitHub Actions deployments on `git push`, see [deploy/CICD_SETUP.md](deploy/CICD_SETUP.md).
+
+---
+
+## Option 2: Local Development Setup
+
+### 1. Initialize Python Environment & Data
+From the `RetailInventoryMCP/` directory:
 ```bash
-# Create and activate a virtual environment
 python -m venv .venv
-source .venv/bin/activate
+source .venv/bin/activate        # Windows PowerShell: .venv\Scripts\Activate.ps1
 
-# Install root dependencies
-pip install -r requirements.txt
+pip install -r backend/requirements.txt
 
-# Seed the database
+# Seed SQLite database and build RAG vector store
 python data/init_db.py
-
-# Initialize the Knowledge Base (RAG)
 python data/init_rag.py
 ```
 
----
+### 2. Run the FastAPI + LangGraph Backend
+```bash
+cp backend/.env.example backend/.env
+# Add OPENAI_API_KEY and APP_API_KEY to backend/.env
 
-## 2. Running the AI Backend (FastAPI + LangGraph)
+uvicorn backend.main:app --host 0.0.0.0 --port 8000 --reload
+```
+*The backend runs on `http://localhost:8000` and spawns `mcp_server/server.py` automatically using the active Python interpreter (`sys.executable`).*
 
-The backend exposes a `/chat` endpoint and automatically spins up the MCP server to give the AI access to the retail inventory data.
-
-1. **Configure Environment Variables**:
-   Navigate to the `backend/` directory and configure your API Keys:
-   ```bash
-   cp backend/.env.example backend/.env
-   # Open backend/.env and add your OPENAI_API_KEY
-   # Also add a secure, random string for APP_API_KEY
-   ```
-
-2. **Install Backend Dependencies**:
-   Ensure your virtual environment is still activated from the root directory:
-   ```bash
-   pip install -r backend/requirements.txt
-   ```
-
-3. **Start the Backend Server**:
-   From the `backend/` directory, start the FastAPI server:
-   ```bash
-   cd backend
-   python main.py
-   ```
-   *The server will run on `http://localhost:8000`.*
+### 3. Run the React Chat UI
+In a second terminal:
+```bash
+cd frontend
+npm install
+echo "VITE_APP_API_KEY=your_matching_app_api_key" > .env.local
+npm run dev
+```
+Open `http://localhost:5173`. Vite proxies `/api/*` requests directly to `http://localhost:8000/*`.
 
 ---
 
-## 3. Running the Chat UI (React)
+## Connecting Directly to the MCP Server
 
-The frontend is a sleek Vite-powered React application.
+### Remote HTTPS (Production Streamable HTTP)
+- **MCP Endpoint:** `https://<YOUR_SITE_HOST>/mcp`
+- **Authentication:** `X-API-Key: <APP_API_KEY>` or `Authorization: Bearer <APP_API_KEY>`
 
-1. **Install Dependencies**:
-   Open a **new terminal tab**, navigate to the `frontend/` directory, and install the Node modules:
-   ```bash
-   cd frontend
-   npm install
-   ```
+List available tools via `curl`:
+```bash
+curl -X POST https://<YOUR_SITE_HOST>/mcp \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -H "X-API-Key: YOUR_APP_API_KEY" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
+```
 
-2. **Configure Environment Variables**:
-   The frontend must send an API key to the backend. Create a `.env.local` file:
-   ```bash
-   # Add your matching VITE_APP_API_KEY to this file
-   echo "VITE_APP_API_KEY=your_secure_api_key_here" > .env.local
-   ```
+Call a tool via `curl`:
+```bash
+curl -X POST https://<YOUR_SITE_HOST>/mcp \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -H "Authorization: Bearer YOUR_APP_API_KEY" \
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"product_search","arguments":{"query":"TV"}}}'
+```
 
-3. **Start the Development Server**:
-   ```bash
-   npm run dev
-   ```
-
-Open your browser to `http://localhost:5173` to interact with your AI Inventory Assistant!
-
----
-
-## Advanced: Testing the MCP Server Directly
-
-If you want to manually test the MCP Server tools (`inventory.get_stock`, `inventory.product_search`, `forecast_demand`, `optimize_price`) independently from the AI chatbot, you can use the official MCP Inspector from the root directory:
+### Local stdio Testing (MCP Inspector)
 ```bash
 npx @modelcontextprotocol/inspector .venv/bin/python mcp_server/server.py
 ```
