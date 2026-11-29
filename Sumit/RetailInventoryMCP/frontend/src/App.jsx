@@ -1,20 +1,59 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { Send, Store, Clock, Search, Trash2, X, PanelLeft, ShieldAlert } from 'lucide-react';
+import {
+  Send,
+  Store,
+  Clock,
+  MessageSquare,
+  Plus,
+  Trash2,
+  X,
+  PanelLeft,
+  ShieldAlert,
+} from 'lucide-react';
 import './index.css';
 
-const RECENT_SEARCHES_KEY = 'retail_inventory_recent_searches';
-const MAX_RECENT_SEARCHES = 20;
+const SESSIONS_STORAGE_KEY = 'retail_inventory_sessions';
+const MAX_STORED_SESSIONS = 20;
 const MAX_MESSAGE_LENGTH = 500;
 const BLOCKED_HISTORY_CATEGORIES = new Set(['pii_or_secret', 'prompt_injection']);
 
-function loadRecentSearches() {
+const WELCOME_MESSAGE = {
+  role: 'ai',
+  content:
+    "Hello! I'm your Retail Inventory Assistant. Start a topic here and ask follow-up questions within the same session, or click New Chat to start a fresh session.",
+};
+
+function generateSessionId() {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID().replace(/-/g, '');
+  }
+  return `sess_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function createEmptySession(id = generateSessionId()) {
+  const now = Date.now();
+  return {
+    id,
+    title: 'New Session',
+    messages: [WELCOME_MESSAGE],
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
+function loadStoredSessions() {
   try {
-    const raw = localStorage.getItem(RECENT_SEARCHES_KEY);
+    const raw = localStorage.getItem(SESSIONS_STORAGE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
     return parsed.filter(
-      (item) => item && typeof item.query === 'string' && item.query.trim().length > 0
+      (s) =>
+        s &&
+        typeof s.id === 'string' &&
+        typeof s.title === 'string' &&
+        Array.isArray(s.messages) &&
+        s.messages.length > 0
     );
   } catch {
     return [];
@@ -33,15 +72,35 @@ function formatTimestamp(timestamp) {
   });
 }
 
+function countUserQuestions(messages) {
+  return messages.filter((m) => m.role === 'user').length;
+}
+
+function getApiConfig() {
+  const chatUrl = import.meta.env.VITE_API_URL || '/api/chat';
+  const apiBase = chatUrl.replace(/\/chat\/?$/, '');
+  const headers = {
+    'Content-Type': 'application/json',
+  };
+  if (import.meta.env.VITE_APP_API_KEY) {
+    headers['X-API-Key'] = import.meta.env.VITE_APP_API_KEY;
+  }
+  return { chatUrl, apiBase, headers };
+}
+
 function App() {
-  const [messages, setMessages] = useState([
-    { role: 'ai', content: "Hello! I'm your Retail Inventory Assistant. How can I help you check stock or find products today?" }
-  ]);
+  const [sessions, setSessions] = useState(loadStoredSessions);
+  const [activeSession, setActiveSession] = useState(() => {
+    const saved = loadStoredSessions();
+    return saved.length > 0 ? saved[0] : createEmptySession();
+  });
   const [input, setInput] = useState('');
   const [isLoading, setIsLoading] = useState(false);
-  const [recentSearches, setRecentSearches] = useState(loadRecentSearches);
   const [isSidebarOpen, setIsSidebarOpen] = useState(true);
   const messagesEndRef = useRef(null);
+  const inputRef = useRef(null);
+
+  const messages = activeSession.messages;
 
   const scrollToBottom = () => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -53,69 +112,127 @@ function App() {
 
   useEffect(() => {
     try {
-      localStorage.setItem(RECENT_SEARCHES_KEY, JSON.stringify(recentSearches));
+      localStorage.setItem(SESSIONS_STORAGE_KEY, JSON.stringify(sessions));
     } catch {
       // Ignore storage errors (e.g., private browsing quota)
     }
-  }, [recentSearches]);
+  }, [sessions]);
 
-  const recordRecentSearch = (query) => {
-    const normalized = query.trim();
-    if (!normalized) return;
-
-    setRecentSearches((prev) => {
-      const filtered = prev.filter(
-        (item) => item.query.toLowerCase() !== normalized.toLowerCase()
-      );
-      return [
-        { id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`, query: normalized, timestamp: Date.now() },
-        ...filtered,
-      ].slice(0, MAX_RECENT_SEARCHES);
+  const upsertStoredSession = (updatedSession) => {
+    setSessions((prev) => {
+      const others = prev.filter((s) => s.id !== updatedSession.id);
+      return [updatedSession, ...others].slice(0, MAX_STORED_SESSIONS);
     });
   };
 
-  const removeRecentSearch = (e, id) => {
-    e.stopPropagation();
-    setRecentSearches((prev) => prev.filter((item) => item.id !== id));
+  const handleNewChat = async () => {
+    if (isLoading) return;
+
+    let newId = generateSessionId();
+    try {
+      const { apiBase, headers } = getApiConfig();
+      const resp = await fetch(`${apiBase}/sessions`, {
+        method: 'POST',
+        headers,
+      });
+      if (resp.ok) {
+        const data = await resp.json();
+        if (data.session_id) {
+          newId = data.session_id;
+        }
+      }
+    } catch {
+      // Fall back to client-generated session ID if offline
+    }
+
+    const freshSession = createEmptySession(newId);
+    setActiveSession(freshSession);
+    setInput('');
+    inputRef.current?.focus();
   };
 
-  const clearRecentSearches = () => {
-    setRecentSearches([]);
+  const handleSelectSession = (session) => {
+    if (isLoading) return;
+    setActiveSession(session);
+    inputRef.current?.focus();
+  };
+
+  const deleteBackendSession = (sessionId) => {
+    const { apiBase, headers } = getApiConfig();
+    fetch(`${apiBase}/sessions/${encodeURIComponent(sessionId)}`, {
+      method: 'DELETE',
+      headers,
+    }).catch(() => {
+      // Best-effort backend cleanup
+    });
+  };
+
+  const handleRemoveSession = (e, sessionId) => {
+    e.stopPropagation();
+    deleteBackendSession(sessionId);
+
+    setSessions((prev) => {
+      const remaining = prev.filter((s) => s.id !== sessionId);
+      if (activeSession.id === sessionId) {
+        setActiveSession(remaining.length > 0 ? remaining[0] : createEmptySession());
+      }
+      return remaining;
+    });
+  };
+
+  const handleClearAllSessions = () => {
+    sessions.forEach((s) => deleteBackendSession(s.id));
+    setSessions([]);
+    setActiveSession(createEmptySession());
   };
 
   const sendMessage = async (rawMessage) => {
     const userMessage = rawMessage.trim();
     if (!userMessage || isLoading) return;
 
+    const currentSession = activeSession;
+    const priorHistory = currentSession.messages
+      .slice(1) // omit initial welcome banner
+      .filter((m) => !m.guardrail)
+      .slice(-20)
+      .map((m) => ({ role: m.role, content: m.content }));
+
+    const nextUserMessages = [...currentSession.messages, { role: 'user', content: userMessage }];
+    const pendingSession = {
+      ...currentSession,
+      messages: nextUserMessages,
+      updatedAt: Date.now(),
+    };
+
     setInput('');
-    setMessages((prev) => [...prev, { role: 'user', content: userMessage }]);
+    setActiveSession(pendingSession);
     setIsLoading(true);
 
     try {
-      const apiUrl = import.meta.env.VITE_API_URL || '/api/chat';
-      const headers = {
-        'Content-Type': 'application/json',
-      };
-      if (import.meta.env.VITE_APP_API_KEY) {
-        headers['X-API-Key'] = import.meta.env.VITE_APP_API_KEY;
-      }
+      const { chatUrl, headers } = getApiConfig();
 
-      const response = await fetch(apiUrl, {
+      const response = await fetch(chatUrl, {
         method: 'POST',
         headers,
-        body: JSON.stringify({ message: userMessage }),
+        body: JSON.stringify({
+          message: userMessage,
+          session_id: currentSession.id,
+          history: priorHistory,
+        }),
       });
 
       if (response.status === 429) {
         const errData = await response.json().catch(() => ({}));
-        setMessages((prev) => [
+        const rateLimitMsg = {
+          role: 'ai',
+          content: errData.detail || 'Too many requests. Please wait a moment before trying again.',
+          guardrail: true,
+        };
+        setActiveSession((prev) => ({
           ...prev,
-          {
-            role: 'ai',
-            content: errData.detail || 'Too many requests. Please wait a moment before trying again.',
-            guardrail: true,
-          },
-        ]);
+          messages: [...prev.messages, rateLimitMsg],
+          updatedAt: Date.now(),
+        }));
         return;
       }
 
@@ -125,27 +242,46 @@ function App() {
       }
 
       const data = await response.json();
-      if (!BLOCKED_HISTORY_CATEGORIES.has(data.guardrail_category)) {
-        recordRecentSearch(userMessage);
-      }
+      const resolvedSessionId = data.session_id || currentSession.id;
+      const isBlockedSensitive = BLOCKED_HISTORY_CATEGORIES.has(data.guardrail_category);
 
-      setMessages((prev) => [
-        ...prev,
-        {
-          role: 'ai',
-          content: data.response,
-          guardrail: Boolean(data.guardrail_triggered),
-        },
-      ]);
+      const aiMsg = {
+        role: 'ai',
+        content: data.response,
+        guardrail: Boolean(data.guardrail_triggered),
+      };
+
+      const hasPriorUserTurns = countUserQuestions(currentSession.messages) > 0;
+      const nextTitle =
+        !hasPriorUserTurns && !isBlockedSensitive
+          ? userMessage
+          : currentSession.title;
+
+      const completedSession = {
+        ...pendingSession,
+        id: resolvedSessionId,
+        title: nextTitle,
+        messages: [...nextUserMessages, aiMsg],
+        updatedAt: Date.now(),
+      };
+
+      setActiveSession(completedSession);
+
+      // Persist session in Recent Searches (skip persisting if the only message was blocked PII/injection)
+      if (!isBlockedSensitive || hasPriorUserTurns) {
+        upsertStoredSession(completedSession);
+      }
     } catch (error) {
       console.error(error);
-      setMessages((prev) => [
+      const errMsg = {
+        role: 'ai',
+        content: "Sorry, I couldn't connect to the server. Make sure the FastAPI backend is running.",
+      };
+      setActiveSession((prev) => ({
         ...prev,
-        {
-          role: 'ai',
-          content: "Sorry, I couldn't connect to the server. Make sure the FastAPI backend is running.",
-        },
-      ]);
+        messages: [...prev.messages, errMsg],
+        updatedAt: Date.now(),
+      }));
     } finally {
       setIsLoading(false);
     }
@@ -156,9 +292,7 @@ function App() {
     await sendMessage(input);
   };
 
-  const handleRecentClick = async (query) => {
-    await sendMessage(query);
-  };
+  const activeQuestionCount = countUserQuestions(messages);
 
   return (
     <div className={`app-shell ${isSidebarOpen ? 'sidebar-open' : 'sidebar-collapsed'}`}>
@@ -168,12 +302,12 @@ function App() {
             <Clock size={18} color="#60a5fa" />
             <h2>Recent Searches</h2>
           </div>
-          {recentSearches.length > 0 && (
+          {sessions.length > 0 && (
             <button
               type="button"
               className="clear-history-btn"
-              onClick={clearRecentSearches}
-              title="Clear all recent searches"
+              onClick={handleClearAllSessions}
+              title="Clear all saved sessions"
             >
               <Trash2 size={14} />
               <span>Clear</span>
@@ -181,41 +315,63 @@ function App() {
           )}
         </div>
 
+        <div className="sidebar-actions">
+          <a
+            href="#new-chat"
+            className="new-chat-link"
+            onClick={(e) => {
+              e.preventDefault();
+              handleNewChat();
+            }}
+            aria-disabled={isLoading}
+          >
+            <Plus size={16} />
+            <span>New Chat</span>
+          </a>
+        </div>
+
         <div className="sidebar-content">
-          {recentSearches.length === 0 ? (
+          {sessions.length === 0 ? (
             <div className="sidebar-empty">
-              <Search size={24} />
-              <p>No recent searches yet.</p>
-              <span>Your queries will be saved here for quick access.</span>
+              <MessageSquare size={24} />
+              <p>No recent sessions yet.</p>
+              <span>Your chat sessions will be saved here so you can revisit or continue them.</span>
             </div>
           ) : (
             <ul className="recent-list">
-              {recentSearches.map((item) => (
-                <li key={item.id} className="recent-item-wrapper">
-                  <button
-                    type="button"
-                    className="recent-item"
-                    onClick={() => handleRecentClick(item.query)}
-                    disabled={isLoading}
-                    title={item.query}
-                  >
-                    <Search size={14} className="recent-item-icon" />
-                    <div className="recent-item-text">
-                      <span className="recent-query">{item.query}</span>
-                      <span className="recent-time">{formatTimestamp(item.timestamp)}</span>
-                    </div>
-                  </button>
-                  <button
-                    type="button"
-                    className="recent-delete-btn"
-                    onClick={(e) => removeRecentSearch(e, item.id)}
-                    aria-label={`Remove "${item.query}" from recent searches`}
-                    title="Remove"
-                  >
-                    <X size={14} />
-                  </button>
-                </li>
-              ))}
+              {sessions.map((session) => {
+                const isActive = session.id === activeSession.id;
+                const qCount = countUserQuestions(session.messages);
+                return (
+                  <li key={session.id} className="recent-item-wrapper">
+                    <button
+                      type="button"
+                      className={`recent-item${isActive ? ' active' : ''}`}
+                      onClick={() => handleSelectSession(session)}
+                      disabled={isLoading}
+                      title={session.title}
+                    >
+                      <MessageSquare size={14} className="recent-item-icon" />
+                      <div className="recent-item-text">
+                        <span className="recent-query">{session.title}</span>
+                        <span className="recent-time">
+                          {qCount} {qCount === 1 ? 'question' : 'questions'} ·{' '}
+                          {formatTimestamp(session.updatedAt)}
+                        </span>
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      className="recent-delete-btn"
+                      onClick={(e) => handleRemoveSession(e, session.id)}
+                      aria-label={`Remove session "${session.title}"`}
+                      title="Remove session"
+                    >
+                      <X size={14} />
+                    </button>
+                  </li>
+                );
+              })}
             </ul>
           )}
         </div>
@@ -223,17 +379,38 @@ function App() {
 
       <main className="chat-container">
         <div className="chat-header">
-          <button
-            type="button"
-            className="sidebar-toggle-btn"
-            onClick={() => setIsSidebarOpen((prev) => !prev)}
-            aria-label={isSidebarOpen ? 'Hide recent searches' : 'Show recent searches'}
-            title={isSidebarOpen ? 'Hide recent searches' : 'Show recent searches'}
+          <div className="chat-header-left">
+            <button
+              type="button"
+              className="sidebar-toggle-btn"
+              onClick={() => setIsSidebarOpen((prev) => !prev)}
+              aria-label={isSidebarOpen ? 'Hide recent searches' : 'Show recent searches'}
+              title={isSidebarOpen ? 'Hide recent searches' : 'Show recent searches'}
+            >
+              <PanelLeft size={18} />
+            </button>
+            <Store size={24} color="#60a5fa" />
+            <div className="chat-header-titles">
+              <h1>Retail Inventory AI</h1>
+              <span className="session-subtitle" title={`Session ID: ${activeSession.id}`}>
+                {activeQuestionCount > 0
+                  ? `${activeSession.title}`
+                  : 'New session · Context active'}
+              </span>
+            </div>
+          </div>
+
+          <a
+            href="#new-chat"
+            className="header-new-chat-link"
+            onClick={(e) => {
+              e.preventDefault();
+              handleNewChat();
+            }}
           >
-            <PanelLeft size={18} />
-          </button>
-          <Store size={24} color="#60a5fa" />
-          <h1>Retail Inventory AI</h1>
+            <Plus size={15} />
+            <span>New Chat</span>
+          </a>
         </div>
 
         <div className="chat-messages">
@@ -261,11 +438,12 @@ function App() {
         <form className="chat-input-area" onSubmit={handleSend}>
           <div className="chat-input-wrapper">
             <input
+              ref={inputRef}
               type="text"
               value={input}
               onChange={(e) => setInput(e.target.value)}
               maxLength={MAX_MESSAGE_LENGTH}
-              placeholder="Ask about TVs, laptops, or specific product IDs..."
+              placeholder="Ask about TVs, laptops, policies, or follow up on this session..."
               disabled={isLoading}
             />
             {input.length >= 400 && (

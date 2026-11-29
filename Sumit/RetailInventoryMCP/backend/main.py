@@ -1,6 +1,9 @@
 import os
+import re
 import sys
+import uuid
 import contextlib
+from typing import List, Literal, Optional
 from fastapi import FastAPI, HTTPException, Request, Security, Depends
 from fastapi.security import APIKeyHeader
 from fastapi.middleware.cors import CORSMiddleware
@@ -9,6 +12,7 @@ from pydantic import BaseModel, Field
 from dotenv import load_dotenv
 
 from langchain_openai import ChatOpenAI
+from langgraph.checkpoint.memory import MemorySaver
 from langgraph.prebuilt import create_react_agent
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
@@ -45,15 +49,17 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=allow_origins,
     allow_credentials=True,
-    allow_methods=["POST", "OPTIONS", "GET"],
+    allow_methods=["POST", "OPTIONS", "GET", "DELETE"],
     allow_headers=["*"],
 )
 
-# Global variables for MCP client, guardrail classifier, and agent
+# Global variables for MCP client, guardrail classifier, session memory, and agent
 _mcp_client = None
 _mcp_session = None
 _agent = None
 _guardrail_llm = None
+_memory = MemorySaver()
+_SESSION_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 @contextlib.asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -102,7 +108,12 @@ GUIDELINES:
 """
     llm = ChatOpenAI(model="gpt-4o-mini")
     _guardrail_llm = ChatOpenAI(model="gpt-4o-mini", temperature=0) if ENABLE_LLM_GUARDRAIL else None
-    _agent = create_react_agent(llm, tools=mcp_tools, prompt=system_prompt)
+    _agent = create_react_agent(
+        llm,
+        tools=mcp_tools,
+        prompt=system_prompt,
+        checkpointer=_memory,
+    )
 
     async with mcp_server_instance.session_manager.run():
         yield
@@ -115,8 +126,24 @@ GUIDELINES:
 
 app.router.lifespan_context = lifespan
 
+class HistoryMessage(BaseModel):
+    role: Literal["user", "ai", "assistant"]
+    content: str = Field(..., min_length=1, max_length=2000)
+
+
 class ChatRequest(BaseModel):
     message: str = Field(..., min_length=1, max_length=MAX_MESSAGE_LENGTH, description="The user's input message")
+    session_id: Optional[str] = Field(
+        default=None,
+        max_length=64,
+        description="Conversation session ID used to preserve multi-turn context",
+    )
+    history: Optional[List[HistoryMessage]] = Field(
+        default=None,
+        max_length=20,
+        description="Optional prior session turns used to restore context if server memory was reset",
+    )
+
 
 api_key_header = APIKeyHeader(name="X-API-Key")
 
@@ -140,12 +167,81 @@ def _get_client_id(http_request: Request) -> str:
     return "unknown"
 
 
+def _resolve_session_id(raw_session_id: Optional[str]) -> str:
+    if not raw_session_id or not raw_session_id.strip():
+        return uuid.uuid4().hex
+    cleaned = raw_session_id.strip()
+    if not _SESSION_ID_PATTERN.match(cleaned):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid session_id format. Use 1-64 alphanumeric, dash, or underscore characters.",
+        )
+    return cleaned
+
+
+def _extract_recent_session_context(
+    session_id: str,
+    fallback_history: Optional[List[HistoryMessage]] = None,
+) -> list[tuple[str, str]]:
+    """Return recent (role, content) pairs from session memory or client history."""
+    config = {"configurable": {"thread_id": session_id}}
+    try:
+        checkpoint_tuple = _memory.get_tuple(config)
+    except Exception:
+        checkpoint_tuple = None
+
+    if checkpoint_tuple and checkpoint_tuple.checkpoint:
+        channel_values = checkpoint_tuple.checkpoint.get("channel_values", {})
+        stored_messages = channel_values.get("messages", [])
+        context: list[tuple[str, str]] = []
+        for msg in stored_messages:
+            msg_type = getattr(msg, "type", "")
+            content = getattr(msg, "content", "")
+            if msg_type in ("human", "ai") and isinstance(content, str) and content.strip():
+                role = "user" if msg_type == "human" else "assistant"
+                context.append((role, content.strip()))
+        if context:
+            return context[-4:]
+
+    if fallback_history:
+        return [
+            ("user" if item.role == "user" else "assistant", item.content.strip())
+            for item in fallback_history[-4:]
+            if item.content.strip()
+        ]
+    return []
+
+
+def _clear_session_memory(session_id: str) -> None:
+    if hasattr(_memory, "delete_thread"):
+        _memory.delete_thread(session_id)
+        return
+    storage = getattr(_memory, "storage", None)
+    if isinstance(storage, dict):
+        storage.pop(session_id, None)
+
+
 @app.get("/health")
 async def health_check():
     return {
         "status": "ok" if _agent is not None else "initializing",
         "agent_ready": _agent is not None,
     }
+
+
+@app.post("/sessions")
+async def create_session(api_key: str = Depends(get_api_key)):
+    """Create a fresh chat session identifier."""
+    return {"session_id": uuid.uuid4().hex}
+
+
+@app.delete("/sessions/{session_id}")
+async def delete_session(session_id: str, api_key: str = Depends(get_api_key)):
+    """Clear backend memory for a given chat session."""
+    cleaned_id = _resolve_session_id(session_id)
+    _clear_session_memory(cleaned_id)
+    return {"deleted": True, "session_id": cleaned_id}
+
 
 @app.get("/tools")
 async def list_tools(api_key: str = Depends(get_api_key)):
@@ -171,8 +267,14 @@ async def chat_endpoint(
     http_request: Request,
     api_key: str = Depends(get_api_key),
 ):
+    session_id = _resolve_session_id(request.session_id)
+
     if not _agent:
-        return {"response": "Agent is initializing. Please wait.", "guardrail_triggered": False}
+        return {
+            "response": "Agent is initializing. Please wait.",
+            "session_id": session_id,
+            "guardrail_triggered": False,
+        }
 
     # 1. Rate-limit guardrail
     client_id = _get_client_id(http_request)
@@ -191,24 +293,47 @@ async def chat_endpoint(
     if not det_check.allowed:
         return {
             "response": det_check.safe_response,
+            "session_id": session_id,
             "guardrail_triggered": True,
             "guardrail_category": det_check.category,
         }
 
-    # 3. Semantic LLM input guardrail (catches subtle off-topic/adversarial inputs)
+    # 3. Semantic LLM input guardrail (with recent session context so follow-ups work cleanly)
     if ENABLE_LLM_GUARDRAIL and _guardrail_llm is not None:
-        llm_check = await check_input_with_llm(user_message, _guardrail_llm)
+        recent_context = _extract_recent_session_context(session_id, request.history)
+        llm_check = await check_input_with_llm(
+            user_message,
+            _guardrail_llm,
+            recent_context=recent_context,
+        )
         if not llm_check.allowed:
             return {
                 "response": llm_check.safe_response,
+                "session_id": session_id,
                 "guardrail_triggered": True,
                 "guardrail_category": llm_check.category,
             }
 
-    # 4. Agent execution + output guardrail sanitization
-    inputs = {"messages": [("user", user_message)]}
+    # 4. Agent execution with LangGraph session memory + output guardrail sanitization
+    config = {"configurable": {"thread_id": session_id}}
+    messages_to_send: list[tuple[str, str]] = []
+
+    # Hydrate checkpoint from client history if resuming a saved session after a server restart
     try:
-        result = await _agent.ainvoke(inputs)
+        has_checkpoint = _memory.get_tuple(config) is not None
+    except Exception:
+        has_checkpoint = False
+
+    if not has_checkpoint and request.history:
+        for item in request.history[-20:]:
+            role = "user" if item.role == "user" else "assistant"
+            messages_to_send.append((role, item.content.strip()))
+
+    messages_to_send.append(("user", user_message))
+    inputs = {"messages": messages_to_send}
+
+    try:
+        result = await _agent.ainvoke(inputs, config=config)
         raw_response = result["messages"][-1].content
         if isinstance(raw_response, list):
             raw_response = " ".join(
@@ -218,6 +343,7 @@ async def chat_endpoint(
         safe_response, was_sanitized = sanitize_output(str(raw_response))
         return {
             "response": safe_response,
+            "session_id": session_id,
             "guardrail_triggered": was_sanitized,
             "guardrail_category": "output_sanitized" if was_sanitized else None,
         }
@@ -225,6 +351,7 @@ async def chat_endpoint(
         print(f"Error during agent invocation: {e}")
         return {
             "response": "I encountered an internal error while processing your request. Please try again later.",
+            "session_id": session_id,
             "guardrail_triggered": False,
         }
 

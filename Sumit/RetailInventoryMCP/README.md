@@ -1,12 +1,24 @@
 # Retail Inventory AI Assistant
 
-A full-stack, AI-powered Retail Inventory Assistant built with a **React (Vite)** frontend, a **FastAPI + LangGraph** backend, and a **Model Context Protocol (MCP)** server with **Demand Forecasting**, **Price Optimization**, and **Knowledge Base Search (RAG)**. Containerized with Docker Compose, fronted by **Caddy 2 (automatic HTTPS)**, and deployed automatically to an InterServer Linux VPS via **GitHub Actions**.
+A full-stack, AI-powered Retail Inventory Assistant built with a **React (Vite)** frontend, a **FastAPI + LangGraph** backend with **multi-layer AI guardrails** and **multi-turn session memory**, and a **Model Context Protocol (MCP)** server supporting **Demand Forecasting**, **Price Optimization**, and **Knowledge Base Search (RAG)**. Containerized with Docker Compose, fronted by **Caddy 2 (automatic HTTPS)**, and deployed automatically to an InterServer Linux VPS via **GitHub Actions**.
+
+## Key Features
+
+- **Multi-Turn Conversational Sessions & Local History**: Collapsible **Recent Searches** sidebar persisted in browser `localStorage` (up to 20 sessions) with **New Chat**, session switching, delete/clear actions, backend LangGraph `MemorySaver` checkpointing, and automatic client-history rehydration if the server restarts.
+- **Multi-Layer Guardrails & Rate Limiting**:
+  - Per-client IP sliding-window rate limiter (`429 Too Many Requests` + `Retry-After`).
+  - Fast deterministic input guardrails blocking empty/overlong messages (`> 500` chars), PII/secrets (SSNs, OpenAI keys, Luhn-validated credit cards), prompt injections/jailbreaks, and obvious off-topic queries.
+  - Context-aware semantic LLM classifier (`gpt-4o-mini`, configurable via `ENABLE_LLM_GUARDRAIL`) that permits retail follow-ups while blocking subtle off-topic or adversarial prompts.
+  - Output sanitization redacting leaked secrets, system-prompt fingerprints, PII, and internal file paths.
+  - UI **Guardrail Notice** badges and live input character counter (`400–500`).
+- **Dual-Transport MCP Server**: Runs as a local `stdio` subprocess for the LangGraph agent and is mounted over authenticated **Streamable HTTP** at `/mcp` for external MCP clients, with input validation across all tools.
 
 ## Project Structure
 
-- **`frontend/`**: React + Vite chat UI with multi-stage Docker build (`node:22-alpine` → `nginx:1.27-alpine`).
-- **`backend/`**: FastAPI + LangGraph orchestrator exposing `/chat`, `/health`, `/tools`, and the mounted MCP Streamable HTTP endpoint (`/mcp`).
-- **`mcp_server/`**: FastMCP server (`server.py`) and SQLite helper (`db.py`) supporting both `stdio` (for the internal LangGraph subprocess) and Streamable HTTP (`/mcp`).
+- **`frontend/`**: React 19 + Vite chat UI with collapsible Recent Searches session sidebar, Guardrail Notice badges, and multi-stage Docker build (`node:22-alpine` → `nginx:1.27-alpine`).
+- **`backend/`**: FastAPI + LangGraph orchestrator (`main.py`) and guardrails module (`guardrails.py`) exposing `/chat`, `/sessions`, `/health`, `/tools`, and the mounted MCP Streamable HTTP endpoint (`/mcp`).
+- **`mcp_server/`**: FastMCP server (`server.py`, with input validation) and SQLite helper (`db.py`) supporting both `stdio` and Streamable HTTP (`/mcp`).
+- **`tests/`**: Unit test suite (`test_guardrails.py`) covering deterministic guardrails, context-aware LLM semantic guardrails, output sanitization, sliding-window rate limiting, and session memory helpers.
 - **`data/`**: Mock inventory CSV (`inventory.csv`), SQLite database (`inventory.db`), knowledge base markdown docs (`docs/`), precomputed RAG embeddings (`vector_store.json`), and initialization scripts (`init_db.py`, `init_rag.py`).
 - **`deploy/`**: Reverse proxy config (`Caddyfile`), InterServer deployment runbook ([DEPLOY_INTERSERVER.md](deploy/DEPLOY_INTERSERVER.md)), and automated CI/CD setup ([CICD_SETUP.md](deploy/CICD_SETUP.md)).
 - **`docker-compose.yml` & `.env.example`**: Production multi-container stack (`caddy`, `frontend`, `backend`).
@@ -16,11 +28,24 @@ A full-stack, AI-powered Retail Inventory Assistant built with a **React (Vite)*
 
 ## Exposed MCP Tools
 
-1. `get_stock(product_id)` — Current stock quantity and price for a product ID.
-2. `product_search(query)` — Search products by name or category.
+1. `get_stock(product_id)` — Current stock quantity and price for a validated product ID (e.g. `P1001`).
+2. `product_search(query)` — Search products by name or category (max 200 chars).
 3. `search_knowledge_base(query)` — Semantic RAG search across store policies and product specs (`data/docs/`).
 4. `forecast_demand(product_id)` — 30-day demand forecast based on historical sales and seasonality index.
 5. `optimize_price(product_id)` — Dynamic discount/markup recommendation bounded by cost and competitor pricing.
+
+---
+
+## API Endpoints
+
+| Endpoint | Auth | Purpose |
+|---|---|---|
+| `GET /api/health` | Public | Backend & MCP agent readiness (`{"status":"ok","agent_ready":true}`) |
+| `POST /api/chat` | Caddy-injected `X-API-Key` | Multi-turn chat (`message`, `session_id`, optional `history`) with guardrails |
+| `POST /api/sessions` | Caddy-injected `X-API-Key` | Create a fresh session ID |
+| `DELETE /api/sessions/{id}` | Caddy-injected `X-API-Key` | Clear backend `MemorySaver` state for a session |
+| `GET /api/tools` | Caddy-injected `X-API-Key` | REST JSON list of available MCP tools and schemas |
+| `POST /mcp` | Client `X-API-Key` or `Bearer` | Standard MCP Streamable HTTP JSON-RPC endpoint (`tools/list`, `tools/call`) |
 
 ---
 
@@ -44,7 +69,7 @@ For automated GitHub Actions deployments on `git push`, see [deploy/CICD_SETUP.m
 
 ---
 
-## Option 2: Local Development Setup
+## Option 2: Local Development & Testing
 
 ### 1. Initialize Python Environment & Data
 From the `RetailInventoryMCP/` directory:
@@ -63,6 +88,7 @@ python data/init_rag.py
 ```bash
 cp backend/.env.example backend/.env
 # Add OPENAI_API_KEY and APP_API_KEY to backend/.env
+# Optional: ENABLE_LLM_GUARDRAIL=true, RATE_LIMIT_REQUESTS=30, RATE_LIMIT_WINDOW_SECONDS=60
 
 uvicorn backend.main:app --host 0.0.0.0 --port 8000 --reload
 ```
@@ -77,6 +103,12 @@ echo "VITE_APP_API_KEY=your_matching_app_api_key" > .env.local
 npm run dev
 ```
 Open `http://localhost:5173`. Vite proxies `/api/*` requests directly to `http://localhost:8000/*`.
+
+### 4. Run Unit Tests
+From `RetailInventoryMCP/` (with your virtual environment active):
+```bash
+python -m unittest discover -s tests -v
+```
 
 ---
 

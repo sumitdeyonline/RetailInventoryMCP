@@ -13,6 +13,10 @@ flowchart LR
     VPS --> Verify["Public HTTPS Verification<br/>GET https://162.35.48.236/api/health<br/>Assert agent_ready == true"]
 ```
 
+### What Happens to Live Chat Sessions During a Deploy?
+- Backend `MemorySaver` checkpoints live in `retail-backend`'s process memory and reset when the backend container recreates during a deploy.
+- Because the React frontend stores up to **20 sessions** in browser `localStorage` and sends prior `history` (up to 20 turns) whenever the backend has no checkpoint for a `session_id`, users can seamlessly continue existing sessions right after a deployment with zero context loss.
+
 ### Two Distinct SSH Keys Used
 To keep permissions cleanly separated:
 1. **`~/.ssh/github_actions_deploy` (GitHub Actions → VPS)**: Lets GitHub Actions SSH into `deploy@YOUR_VPS_IP`. Public key goes in VPS `~/.ssh/authorized_keys`; private key goes in GitHub Secret `VPS_SSH_KEY`.
@@ -94,8 +98,14 @@ Open **GitHub Repo → Settings → Secrets and variables → Actions → New re
 
 ---
 
-### 5. Push Changes from the Repository Root (`C:\Work`)
-Remember that `.github/workflows/` lives at the **Git repository root** (`C:\Work`):
+### 5. Local Pre-Push Checks & Pushing from Repository Root (`C:\Work`)
+Before pushing backend/guardrail changes, you can run the guardrail & session unit test suite locally:
+```powershell
+cd C:\Work\Sumit\RetailInventoryMCP
+python -m unittest discover -s tests -v
+```
+
+Then commit and push from the **Git repository root** (`C:\Work`), where `.github/workflows/` lives:
 ```powershell
 cd C:\Work
 git add .github/workflows/deploy-retail-inventory.yml Sumit/RetailInventoryMCP/

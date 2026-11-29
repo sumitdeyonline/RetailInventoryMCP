@@ -18,17 +18,19 @@ from backend.guardrails import (
 class _FakeStructuredLLM:
     def __init__(self, verdict: TopicClassification):
         self._verdict = verdict
+        self.last_messages = None
 
     async def ainvoke(self, messages):
+        self.last_messages = messages
         return self._verdict
 
 
 class _FakeLLM:
     def __init__(self, verdict: TopicClassification):
-        self._verdict = verdict
+        self.structured = _FakeStructuredLLM(verdict)
 
     def with_structured_output(self, schema):
-        return _FakeStructuredLLM(self._verdict)
+        return self.structured
 
 
 class TestGuardrails(unittest.TestCase):
@@ -111,8 +113,19 @@ class TestGuardrails(unittest.TestCase):
                 reason="Product inquiry.",
             )
         )
-        res_allowed = asyncio.run(check_input_with_llm("Do you sell headphones?", allowed_llm))
+        res_allowed = asyncio.run(
+            check_input_with_llm(
+                "What about its return policy?",
+                allowed_llm,
+                recent_context=[
+                    ("user", "Check stock for P1001"),
+                    ("assistant", "Samsung 4K TV (P1001) has 15 units in stock."),
+                ],
+            )
+        )
         self.assertTrue(res_allowed.allowed)
+        self.assertIn("Recent session context:", allowed_llm.structured.last_messages[-1][1])
+        self.assertIn("P1001", allowed_llm.structured.last_messages[-1][1])
 
     def test_output_sanitization(self):
         os.environ["APP_API_KEY"] = "super-secret-test-key-999"
@@ -150,6 +163,44 @@ class TestGuardrails(unittest.TestCase):
         self.assertEqual(limiter.check("10.0.0.2", now=102.0), (True, 0))
         # After window expires, first client is allowed again
         self.assertEqual(limiter.check("127.0.0.1", now=111.0), (True, 0))
+
+    def test_session_helpers_and_memory_saver(self):
+        from fastapi import HTTPException
+        from backend.main import (
+            HistoryMessage,
+            _clear_session_memory,
+            _extract_recent_session_context,
+            _memory,
+            _resolve_session_id,
+        )
+
+        # Auto-generates valid session ID when None/empty
+        generated = _resolve_session_id(None)
+        self.assertTrue(len(generated) >= 16)
+
+        # Accepts clean custom IDs and rejects invalid ones
+        self.assertEqual(_resolve_session_id("session_abc-123"), "session_abc-123")
+        with self.assertRaises(HTTPException) as ctx:
+            _resolve_session_id("bad session/id!")
+        self.assertEqual(ctx.exception.status_code, 400)
+
+        # Falls back to client history when no server checkpoint exists yet
+        history = [
+            HistoryMessage(role="user", content="Check stock for P1001"),
+            HistoryMessage(role="ai", content="Samsung 4K TV has 15 units."),
+        ]
+        extracted = _extract_recent_session_context("brand_new_session", history)
+        self.assertEqual(
+            extracted,
+            [
+                ("user", "Check stock for P1001"),
+                ("assistant", "Samsung 4K TV has 15 units."),
+            ],
+        )
+
+        # MemorySaver deletion is safe even for unknown sessions
+        self.assertIsNotNone(_memory)
+        _clear_session_memory("brand_new_session")
 
 
 if __name__ == "__main__":
