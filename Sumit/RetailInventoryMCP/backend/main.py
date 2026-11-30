@@ -1,7 +1,7 @@
 import os
 import re
+import secrets
 import sys
-import uuid
 import contextlib
 from typing import List, Literal, Optional
 from fastapi import FastAPI, HTTPException, Request, Security, Depends
@@ -167,9 +167,14 @@ def _get_client_id(http_request: Request) -> str:
     return "unknown"
 
 
+def _generate_session_id() -> str:
+    """Generate a random 12-digit numeric session ID for /s/<id> URLs."""
+    return str(secrets.randbelow(9 * 10**11) + 10**11)
+
+
 def _resolve_session_id(raw_session_id: Optional[str]) -> str:
     if not raw_session_id or not raw_session_id.strip():
-        return uuid.uuid4().hex
+        return _generate_session_id()
     cleaned = raw_session_id.strip()
     if not _SESSION_ID_PATTERN.match(cleaned):
         raise HTTPException(
@@ -179,29 +184,42 @@ def _resolve_session_id(raw_session_id: Optional[str]) -> str:
     return cleaned
 
 
-def _extract_recent_session_context(
-    session_id: str,
-    fallback_history: Optional[List[HistoryMessage]] = None,
-) -> list[tuple[str, str]]:
-    """Return recent (role, content) pairs from session memory or client history."""
+def _get_stored_session_messages(session_id: str) -> list[dict[str, str]]:
+    """Return full user/ai message history stored in MemorySaver for a session."""
     config = {"configurable": {"thread_id": session_id}}
     try:
         checkpoint_tuple = _memory.get_tuple(config)
     except Exception:
         checkpoint_tuple = None
 
-    if checkpoint_tuple and checkpoint_tuple.checkpoint:
-        channel_values = checkpoint_tuple.checkpoint.get("channel_values", {})
-        stored_messages = channel_values.get("messages", [])
-        context: list[tuple[str, str]] = []
-        for msg in stored_messages:
-            msg_type = getattr(msg, "type", "")
-            content = getattr(msg, "content", "")
-            if msg_type in ("human", "ai") and isinstance(content, str) and content.strip():
-                role = "user" if msg_type == "human" else "assistant"
-                context.append((role, content.strip()))
-        if context:
-            return context[-4:]
+    if not checkpoint_tuple or not checkpoint_tuple.checkpoint:
+        return []
+
+    channel_values = checkpoint_tuple.checkpoint.get("channel_values", {})
+    stored_messages = channel_values.get("messages", [])
+    messages: list[dict[str, str]] = []
+    for msg in stored_messages:
+        msg_type = getattr(msg, "type", "")
+        content = getattr(msg, "content", "")
+        if msg_type in ("human", "ai") and isinstance(content, str) and content.strip():
+            messages.append({
+                "role": "user" if msg_type == "human" else "ai",
+                "content": content.strip(),
+            })
+    return messages
+
+
+def _extract_recent_session_context(
+    session_id: str,
+    fallback_history: Optional[List[HistoryMessage]] = None,
+) -> list[tuple[str, str]]:
+    """Return recent (role, content) pairs from session memory or client history."""
+    stored = _get_stored_session_messages(session_id)
+    if stored:
+        return [
+            ("user" if item["role"] == "user" else "assistant", item["content"])
+            for item in stored[-4:]
+        ]
 
     if fallback_history:
         return [
@@ -231,8 +249,22 @@ async def health_check():
 
 @app.post("/sessions")
 async def create_session(api_key: str = Depends(get_api_key)):
-    """Create a fresh chat session identifier."""
-    return {"session_id": uuid.uuid4().hex}
+    """Create a fresh numeric chat session identifier for /s/<session_id>."""
+    return {"session_id": _generate_session_id()}
+
+
+@app.get("/sessions/{session_id}")
+async def get_session(session_id: str, api_key: str = Depends(get_api_key)):
+    """Fetch stored messages for a session ID (supports direct /s/<id> URL loads)."""
+    cleaned_id = _resolve_session_id(session_id)
+    messages = _get_stored_session_messages(cleaned_id)
+    first_user_msg = next((m["content"] for m in messages if m["role"] == "user"), None)
+    return {
+        "session_id": cleaned_id,
+        "exists": len(messages) > 0,
+        "title": first_user_msg or "New Session",
+        "messages": messages,
+    }
 
 
 @app.delete("/sessions/{session_id}")

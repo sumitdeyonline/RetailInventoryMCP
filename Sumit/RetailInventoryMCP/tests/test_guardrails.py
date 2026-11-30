@@ -170,13 +170,18 @@ class TestGuardrails(unittest.TestCase):
             HistoryMessage,
             _clear_session_memory,
             _extract_recent_session_context,
+            _generate_session_id,
+            _get_stored_session_messages,
             _memory,
             _resolve_session_id,
         )
 
-        # Auto-generates valid session ID when None/empty
+        # Auto-generates valid 12-digit numeric session ID when None/empty
         generated = _resolve_session_id(None)
-        self.assertTrue(len(generated) >= 16)
+        self.assertTrue(generated.isdigit())
+        self.assertEqual(len(generated), 12)
+        self.assertNotEqual(_generate_session_id(), _generate_session_id())
+        self.assertEqual(_get_stored_session_messages(generated), [])
 
         # Accepts clean custom IDs and rejects invalid ones
         self.assertEqual(_resolve_session_id("session_abc-123"), "session_abc-123")

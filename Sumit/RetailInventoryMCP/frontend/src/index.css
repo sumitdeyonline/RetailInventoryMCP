@@ -197,11 +197,12 @@ body {
   color: var(--text-primary);
   font-family: inherit;
   text-align: left;
+  text-decoration: none;
   cursor: pointer;
   transition: all 0.2s ease;
 }
 
-.recent-item:hover:not(:disabled) {
+.recent-item:hover:not(.disabled) {
   background: #f1f5f9;
   border-color: var(--border-strong);
 }
@@ -215,7 +216,7 @@ body {
   color: var(--accent);
 }
 
-.recent-item:disabled {
+.recent-item.disabled {
   opacity: 0.55;
   cursor: not-allowed;
 }
@@ -226,7 +227,7 @@ body {
   color: var(--text-secondary);
 }
 
-.recent-item:hover:not(:disabled) .recent-item-icon {
+.recent-item:hover:not(.disabled) .recent-item-icon {
   color: var(--accent);
 }
 

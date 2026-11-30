@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, useCallback } from 'react';
 import {
   Send,
   Store,
@@ -16,6 +16,7 @@ const SESSIONS_STORAGE_KEY = 'retail_inventory_sessions';
 const MAX_STORED_SESSIONS = 20;
 const MAX_MESSAGE_LENGTH = 500;
 const BLOCKED_HISTORY_CATEGORIES = new Set(['pii_or_secret', 'prompt_injection']);
+const SESSION_URL_REGEX = /^\/s\/([A-Za-z0-9_-]{1,64})\/?$/;
 
 const WELCOME_MESSAGE = {
   role: 'ai',
@@ -24,10 +25,32 @@ const WELCOME_MESSAGE = {
 };
 
 function generateSessionId() {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return crypto.randomUUID().replace(/-/g, '');
+  // Generate a random 12-digit number for clean /s/<random_number> URLs
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    const bytes = new Uint32Array(2);
+    crypto.getRandomValues(bytes);
+    const num = (BigInt(bytes[0]) << 32n) | BigInt(bytes[1]);
+    return String(100000000000n + (num % 900000000000n));
   }
-  return `sess_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+  return String(Math.floor(100000000000 + Math.random() * 900000000000));
+}
+
+function getSessionPath(sessionId) {
+  return `/s/${encodeURIComponent(sessionId)}`;
+}
+
+function getSessionIdFromLocation() {
+  const match = window.location.pathname.match(SESSION_URL_REGEX);
+  return match ? decodeURIComponent(match[1]) : null;
+}
+
+function updateBrowserUrl(path, { replace = false } = {}) {
+  if (window.location.pathname === path) return;
+  if (replace) {
+    window.history.replaceState({ path }, '', path);
+  } else {
+    window.history.pushState({ path }, '', path);
+  }
 }
 
 function createEmptySession(id = generateSessionId()) {
@@ -60,6 +83,26 @@ function loadStoredSessions() {
   }
 }
 
+function resolveInitialState() {
+  const saved = loadStoredSessions();
+  const urlSessionId = getSessionIdFromLocation();
+
+  if (urlSessionId) {
+    const existing = saved.find((s) => s.id === urlSessionId);
+    if (existing) {
+      return { initialSessions: saved, initialActive: existing, needsRemoteFetch: false };
+    }
+    return {
+      initialSessions: saved,
+      initialActive: createEmptySession(urlSessionId),
+      needsRemoteFetch: true,
+    };
+  }
+
+  // Opening root ("/") always starts a fresh New Chat session
+  return { initialSessions: saved, initialActive: createEmptySession(), needsRemoteFetch: false };
+}
+
 function formatTimestamp(timestamp) {
   if (!timestamp) return '';
   const diffSeconds = Math.floor((Date.now() - timestamp) / 1000);
@@ -89,18 +132,87 @@ function getApiConfig() {
 }
 
 function App() {
-  const [sessions, setSessions] = useState(loadStoredSessions);
-  const [activeSession, setActiveSession] = useState(() => {
-    const saved = loadStoredSessions();
-    return saved.length > 0 ? saved[0] : createEmptySession();
-  });
+  const initialRef = useRef(null);
+  if (!initialRef.current) {
+    initialRef.current = resolveInitialState();
+  }
+
+  const [sessions, setSessions] = useState(initialRef.current.initialSessions);
+  const [activeSession, setActiveSession] = useState(initialRef.current.initialActive);
   const [input, setInput] = useState('');
   const [isLoading, setIsLoading] = useState(false);
   const [isSidebarOpen, setIsSidebarOpen] = useState(true);
   const messagesEndRef = useRef(null);
   const inputRef = useRef(null);
+  const sessionsRef = useRef(sessions);
+  sessionsRef.current = sessions;
 
   const messages = activeSession.messages;
+
+  const upsertStoredSession = useCallback((updatedSession) => {
+    setSessions((prev) => {
+      const others = prev.filter((s) => s.id !== updatedSession.id);
+      return [updatedSession, ...others].slice(0, MAX_STORED_SESSIONS);
+    });
+  }, []);
+
+  const hydrateSessionFromBackend = useCallback(
+    async (sessionId) => {
+      try {
+        const { apiBase, headers } = getApiConfig();
+        const resp = await fetch(`${apiBase}/sessions/${encodeURIComponent(sessionId)}`, {
+          method: 'GET',
+          headers,
+        });
+        if (!resp.ok) return;
+        const data = await resp.json();
+        if (data.exists && Array.isArray(data.messages) && data.messages.length > 0) {
+          const now = Date.now();
+          const hydrated = {
+            id: data.session_id || sessionId,
+            title: data.title || 'New Session',
+            messages: [WELCOME_MESSAGE, ...data.messages],
+            createdAt: now,
+            updatedAt: now,
+          };
+          setActiveSession((current) => (current.id === sessionId ? hydrated : current));
+          upsertStoredSession(hydrated);
+        }
+      } catch {
+        // Ignore if backend is unreachable; session remains ready as a fresh local session
+      }
+    },
+    [upsertStoredSession]
+  );
+
+  // Hydrate remote session if opened directly via a /s/<session_id> URL
+  useEffect(() => {
+    if (initialRef.current.needsRemoteFetch) {
+      hydrateSessionFromBackend(initialRef.current.initialActive.id);
+    }
+  }, [hydrateSessionFromBackend]);
+
+  // Handle browser Back / Forward navigation between "/" (New Chat) and /s/<session_id> URLs
+  useEffect(() => {
+    const handlePopState = () => {
+      const urlSessionId = getSessionIdFromLocation();
+      if (!urlSessionId) {
+        setActiveSession(createEmptySession());
+        return;
+      }
+
+      const existing = sessionsRef.current.find((s) => s.id === urlSessionId);
+      if (existing) {
+        setActiveSession(existing);
+      } else {
+        setActiveSession(createEmptySession(urlSessionId));
+        hydrateSessionFromBackend(urlSessionId);
+      }
+    };
+
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, [hydrateSessionFromBackend]);
 
   const scrollToBottom = () => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -117,13 +229,6 @@ function App() {
       // Ignore storage errors (e.g., private browsing quota)
     }
   }, [sessions]);
-
-  const upsertStoredSession = (updatedSession) => {
-    setSessions((prev) => {
-      const others = prev.filter((s) => s.id !== updatedSession.id);
-      return [updatedSession, ...others].slice(0, MAX_STORED_SESSIONS);
-    });
-  };
 
   const handleNewChat = async () => {
     if (isLoading) return;
@@ -142,18 +247,25 @@ function App() {
         }
       }
     } catch {
-      // Fall back to client-generated session ID if offline
+      // Fall back to client-generated random numeric session ID if offline
     }
 
     const freshSession = createEmptySession(newId);
     setActiveSession(freshSession);
+    updateBrowserUrl('/');
     setInput('');
     inputRef.current?.focus();
   };
 
-  const handleSelectSession = (session) => {
+  const handleSelectSession = (e, session) => {
+    // Allow Ctrl/Cmd/Shift/middle-click to open /s/<id> in a new browser tab natively
+    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
+      return;
+    }
+    e.preventDefault();
     if (isLoading) return;
     setActiveSession(session);
+    updateBrowserUrl(getSessionPath(session.id));
     inputRef.current?.focus();
   };
 
@@ -174,7 +286,8 @@ function App() {
     setSessions((prev) => {
       const remaining = prev.filter((s) => s.id !== sessionId);
       if (activeSession.id === sessionId) {
-        setActiveSession(remaining.length > 0 ? remaining[0] : createEmptySession());
+        setActiveSession(createEmptySession());
+        updateBrowserUrl('/', { replace: true });
       }
       return remaining;
     });
@@ -184,6 +297,7 @@ function App() {
     sessions.forEach((s) => deleteBackendSession(s.id));
     setSessions([]);
     setActiveSession(createEmptySession());
+    updateBrowserUrl('/', { replace: true });
   };
 
   const sendMessage = async (rawMessage) => {
@@ -267,9 +381,12 @@ function App() {
 
       setActiveSession(completedSession);
 
-      // Persist session in Recent Searches (skip persisting if the only message was blocked PII/injection)
+      // Persist session in Recent Searches and assign its /s/<id> URL
       if (!isBlockedSensitive || hasPriorUserTurns) {
         upsertStoredSession(completedSession);
+        updateBrowserUrl(getSessionPath(resolvedSessionId), {
+          replace: window.location.pathname !== '/',
+        });
       }
     } catch (error) {
       console.error(error);
@@ -317,9 +434,10 @@ function App() {
 
         <div className="sidebar-actions">
           <a
-            href="#new-chat"
+            href="/"
             className="new-chat-link"
             onClick={(e) => {
+              if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
               e.preventDefault();
               handleNewChat();
             }}
@@ -335,21 +453,23 @@ function App() {
             <div className="sidebar-empty">
               <MessageSquare size={24} />
               <p>No recent sessions yet.</p>
-              <span>Your chat sessions will be saved here so you can revisit or continue them.</span>
+              <span>Your chat sessions will be saved here with their own /s/ URLs.</span>
             </div>
           ) : (
             <ul className="recent-list">
               {sessions.map((session) => {
                 const isActive = session.id === activeSession.id;
                 const qCount = countUserQuestions(session.messages);
+                const sessionUrl = getSessionPath(session.id);
                 return (
                   <li key={session.id} className="recent-item-wrapper">
-                    <button
-                      type="button"
-                      className={`recent-item${isActive ? ' active' : ''}`}
-                      onClick={() => handleSelectSession(session)}
-                      disabled={isLoading}
-                      title={session.title}
+                    <a
+                      href={sessionUrl}
+                      className={`recent-item${isActive ? ' active' : ''}${isLoading ? ' disabled' : ''}`}
+                      onClick={(e) => handleSelectSession(e, session)}
+                      aria-current={isActive ? 'page' : undefined}
+                      aria-disabled={isLoading}
+                      title={`${session.title} (${sessionUrl})`}
                     >
                       <MessageSquare size={14} className="recent-item-icon" />
                       <div className="recent-item-text">
@@ -359,7 +479,7 @@ function App() {
                           {formatTimestamp(session.updatedAt)}
                         </span>
                       </div>
-                    </button>
+                    </a>
                     <button
                       type="button"
                       className="recent-delete-btn"
@@ -392,18 +512,20 @@ function App() {
             <Store size={24} color="#2563eb" />
             <div className="chat-header-titles">
               <h1>Retail Inventory AI</h1>
-              <span className="session-subtitle" title={`Session ID: ${activeSession.id}`}>
-                {activeQuestionCount > 0
-                  ? `${activeSession.title}`
-                  : 'New session · Context active'}
+              <span
+                className="session-subtitle"
+                title={activeQuestionCount > 0 ? getSessionPath(activeSession.id) : 'New chat'}
+              >
+                {activeQuestionCount > 0 ? activeSession.title : 'New chat'}
               </span>
             </div>
           </div>
 
           <a
-            href="#new-chat"
+            href="/"
             className="header-new-chat-link"
             onClick={(e) => {
+              if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
               e.preventDefault();
               handleNewChat();
             }}
