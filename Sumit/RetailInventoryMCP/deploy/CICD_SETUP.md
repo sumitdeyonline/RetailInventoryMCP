@@ -14,8 +14,8 @@ flowchart LR
 ```
 
 ### What Happens to Live Chat Sessions During a Deploy?
-- Backend `MemorySaver` checkpoints live in `retail-backend`'s process memory and reset when the backend container recreates during a deploy.
-- Because the React frontend stores up to **20 sessions** in browser `localStorage` and sends prior `history` (up to 20 turns) whenever the backend has no checkpoint for a `session_id`, users can seamlessly continue existing sessions right after a deployment with zero context loss.
+- Backend `MemorySaver` checkpoints live in `retail-backend`'s process memory and reset when the backend container recreates during a deploy (so `GET /api/sessions/{session_id}` will return `exists: false` for pre-deploy sessions if opened from a fresh browser without local storage).
+- On the user's existing browser, the React frontend stores up to **20 sessions** in `localStorage` (with their `/s/<12-digit-id>` URLs) and sends prior `history` (up to 20 turns) whenever the backend has no checkpoint for a `session_id`, so users can seamlessly continue existing sessions right after a deployment with zero context loss.
 
 ### Two Distinct SSH Keys Used
 To keep permissions cleanly separated:

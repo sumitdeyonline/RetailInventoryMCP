@@ -4,7 +4,7 @@ A full-stack, AI-powered Retail Inventory Assistant built with a **React (Vite)*
 
 ## Key Features
 
-- **Multi-Turn Conversational Sessions & Local History**: Collapsible **Recent Searches** sidebar persisted in browser `localStorage` (up to 20 sessions) with **New Chat**, session switching, delete/clear actions, backend LangGraph `MemorySaver` checkpointing, and automatic client-history rehydration if the server restarts.
+- **Multi-Turn Conversational Sessions, `/s/<id>` URLs & Local History**: Clean light-theme UI with a collapsible **Recent Searches** sidebar persisted in browser `localStorage` (up to 20 sessions). Opening `/` starts a fresh **New Chat**, while each conversation gets a random 12-digit numeric `/s/<session_id>` URL supporting browser Back/Forward, new-tab opening (`Ctrl`/`Cmd`/middle-click), and remote hydration (`GET /api/sessions/{id}`) alongside backend LangGraph `MemorySaver` checkpointing and client-history rehydration after server restarts.
 - **Multi-Layer Guardrails & Rate Limiting**:
   - Per-client IP sliding-window rate limiter (`429 Too Many Requests` + `Retry-After`).
   - Fast deterministic input guardrails blocking empty/overlong messages (`> 500` chars), PII/secrets (SSNs, OpenAI keys, Luhn-validated credit cards), prompt injections/jailbreaks, and obvious off-topic queries.
@@ -15,8 +15,8 @@ A full-stack, AI-powered Retail Inventory Assistant built with a **React (Vite)*
 
 ## Project Structure
 
-- **`frontend/`**: React 19 + Vite chat UI with collapsible Recent Searches session sidebar, Guardrail Notice badges, and multi-stage Docker build (`node:22-alpine` → `nginx:1.27-alpine`).
-- **`backend/`**: FastAPI + LangGraph orchestrator (`main.py`) and guardrails module (`guardrails.py`) exposing `/chat`, `/sessions`, `/health`, `/tools`, and the mounted MCP Streamable HTTP endpoint (`/mcp`).
+- **`frontend/`**: Light-theme React 19 + Vite chat UI with collapsible Recent Searches sidebar, `/s/<session_id>` URL routing, Guardrail Notice badges, and multi-stage Docker build (`node:22-alpine` → `nginx:1.27-alpine`).
+- **`backend/`**: FastAPI + LangGraph orchestrator (`main.py`) and guardrails module (`guardrails.py`) exposing `/chat`, `/sessions` (`POST`, `GET`, `DELETE`), `/health`, `/tools`, and the mounted MCP Streamable HTTP endpoint (`/mcp`).
 - **`mcp_server/`**: FastMCP server (`server.py`, with input validation) and SQLite helper (`db.py`) supporting both `stdio` and Streamable HTTP (`/mcp`).
 - **`tests/`**: Unit test suite (`test_guardrails.py`) covering deterministic guardrails, context-aware LLM semantic guardrails, output sanitization, sliding-window rate limiting, and session memory helpers.
 - **`data/`**: Mock inventory CSV (`inventory.csv`), SQLite database (`inventory.db`), knowledge base markdown docs (`docs/`), precomputed RAG embeddings (`vector_store.json`), and initialization scripts (`init_db.py`, `init_rag.py`).
@@ -42,7 +42,8 @@ A full-stack, AI-powered Retail Inventory Assistant built with a **React (Vite)*
 |---|---|---|
 | `GET /api/health` | Public | Backend & MCP agent readiness (`{"status":"ok","agent_ready":true}`) |
 | `POST /api/chat` | Caddy-injected `X-API-Key` | Multi-turn chat (`message`, `session_id`, optional `history`) with guardrails |
-| `POST /api/sessions` | Caddy-injected `X-API-Key` | Create a fresh session ID |
+| `POST /api/sessions` | Caddy-injected `X-API-Key` | Create a fresh 12-digit numeric `session_id` for `/s/<id>` URLs |
+| `GET /api/sessions/{id}` | Caddy-injected `X-API-Key` | Fetch stored messages and title from `MemorySaver` (for direct `/s/<id>` loads) |
 | `DELETE /api/sessions/{id}` | Caddy-injected `X-API-Key` | Clear backend `MemorySaver` state for a session |
 | `GET /api/tools` | Caddy-injected `X-API-Key` | REST JSON list of available MCP tools and schemas |
 | `POST /mcp` | Client `X-API-Key` or `Bearer` | Standard MCP Streamable HTTP JSON-RPC endpoint (`tools/list`, `tools/call`) |

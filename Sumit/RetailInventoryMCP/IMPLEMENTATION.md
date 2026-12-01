@@ -7,8 +7,8 @@ This document outlines the technical implementation of the Retail Inventory Assi
 The application is built using a decoupled four-layer architecture in production:
 
 1. **Edge Reverse Proxy (Caddy 2)**: Handles public HTTPS (port `443`), automatic Let's Encrypt TLS certificates (including `shortlived` IP certificates), `308` HTTP→HTTPS redirects (port `80`), HSTS/security headers, and server-side `X-API-Key` injection for `/api/*`.
-2. **Frontend (React 19 + Vite → Nginx)**: Serves the compiled SPA with a collapsible **Recent Searches** session sidebar (`localStorage`), **New Chat** / delete / clear session management, and **Guardrail Notice** UI indicators.
-3. **Backend (FastAPI + Guardrails + LangGraph)**: Enforces rate limiting, deterministic & LLM input guardrails, output sanitization, and LangGraph `MemorySaver` multi-turn session checkpointing; exposes REST endpoints (`/chat`, `/sessions`, `/tools`, `/health`) and mounts the authenticated MCP Streamable HTTP endpoint (`/mcp`).
+2. **Frontend (React 19 + Vite → Nginx)**: Serves the compiled light-theme SPA with `/s/<session_id>` History API routing, a collapsible **Recent Searches** session sidebar (`localStorage`), **New Chat** / delete / clear session management, and **Guardrail Notice** UI indicators.
+3. **Backend (FastAPI + Guardrails + LangGraph)**: Enforces rate limiting, deterministic & LLM input guardrails, output sanitization, and LangGraph `MemorySaver` multi-turn session checkpointing; exposes REST endpoints (`/chat`, `/sessions`, `/sessions/{id}`, `/tools`, `/health`) and mounts the authenticated MCP Streamable HTTP endpoint (`/mcp`).
 4. **Model Context Protocol (MCP) Server + Data Layer**: Provides validated, standardized tool access to SQLite (`data/inventory.db`) and the RAG vector store (`data/vector_store.json`) over both internal `stdio` and external Streamable HTTP.
 
 ```mermaid
@@ -21,7 +21,7 @@ flowchart TB
     end
 
     subgraph Internal["Private Docker Network (retail-net)"]
-        FE["React SPA<br/>(nginx:1.27-alpine · :80)"]
+        FE["React SPA<br/>(nginx:1.27-alpine · :80 · / & /s/&lt;id&gt;)"]
         subgraph BE["FastAPI Container (python:3.12-slim · :8000)"]
             API["FastAPI + Uvicorn (1 worker)<br/>/chat · /sessions · /tools · /health"]
             Guard["Guardrails (backend/guardrails.py)<br/>Rate Limit · Input Rules · LLM Classifier · Output Redaction"]
@@ -41,7 +41,7 @@ flowchart TB
 
     User -->|"HTTPS"| Caddy
     ExtMCP -->|"HTTPS /mcp + API Key"| Caddy
-    Caddy -->|"/"| FE
+    Caddy -->|"/ & /s/&lt;id&gt;"| FE
     Caddy -->|"/api/* -> /* (+ X-API-Key)"| API
     Caddy -->|"/mcp*"| MCPHttp
     MCPSub <--> DB
@@ -56,10 +56,12 @@ flowchart TB
 
 ## 1. Frontend Implementation
 
-- **Framework & Styling**: React 19 + Vite (`frontend/`) styled with Vanilla CSS variables ([frontend/src/index.css](frontend/src/index.css)) in a responsive two-pane layout (`app-shell` with collapsible sidebar and chat workspace).
-- **Multi-Session Chat History** ([frontend/src/App.jsx](frontend/src/App.jsx)):
+- **Framework & Styling**: React 19 + Vite (`frontend/`) styled with Vanilla CSS variables ([frontend/src/index.css](frontend/src/index.css)) using a clean light theme (`#eef2f6` page background, `#ffffff` panel, `#f8fafc` sidebar, `#2563eb` blue accent) in a responsive two-pane layout (`app-shell` with collapsible sidebar and chat workspace).
+- **Multi-Session Chat History & `/s/<session_id>` URL Routing** ([frontend/src/App.jsx](frontend/src/App.jsx)):
+  - Generates random 12-digit numeric session IDs (`crypto.getRandomValues`) for clean `/s/<session_id>` URLs and syncs URLs via `window.history.pushState` / `replaceState` with full `popstate` (browser Back/Forward) support.
+  - Opening root (`/`) always starts a fresh **New Chat** session; opening a `/s/<session_id>` link directly loads from `localStorage` if present, or hydrates remotely via `GET /api/sessions/{session_id}` if opened in a fresh tab or browser.
   - Persists up to `20` sessions in browser `localStorage` under `retail_inventory_sessions` (`id`, `title`, `messages`, `createdAt`, `updatedAt`).
-  - Provides **New Chat** (calls `POST /api/sessions`, falling back to `crypto.randomUUID()` if offline), session switching, per-session removal (`DELETE /api/sessions/{id}`), and **Clear** all sessions.
+  - Sidebar items (`<a href="/s/...">`) and **New Chat** links (`<a href="/">`) natively support `Ctrl`/`Cmd`/middle-click to open in a new tab, plus per-session removal (`DELETE /api/sessions/{id}`) and **Clear** all sessions.
   - Sends `session_id` plus up to `20` prior non-guardrail turns (`history`) on each `POST /api/chat` call so backend memory can rehydrate automatically after a server restart.
   - Skips saving sessions to **Recent Searches** if the only turn was blocked for `pii_or_secret` or `prompt_injection`.
 - **Guardrail UX & Input Limits**:
@@ -76,7 +78,8 @@ flowchart TB
 
 - **FastAPI Endpoints** ([backend/main.py](backend/main.py)):
   - `GET /health` — Returns `{"status": "ok"|"initializing", "agent_ready": bool}` for Docker `HEALTHCHECK` and CI/CD verification.
-  - `POST /sessions` — Protected by `X-API-Key`; generates a new UUID `session_id`.
+  - `POST /sessions` — Protected by `X-API-Key`; generates a random 12-digit numeric `session_id` (`secrets.randbelow`) for `/s/<session_id>` URLs.
+  - `GET /sessions/{session_id}` — Protected by `X-API-Key`; validates `session_id` and returns `{ session_id, exists, title, messages }` from `MemorySaver` (`_get_stored_session_messages`) to support direct `/s/<id>` page loads.
   - `DELETE /sessions/{session_id}` — Protected by `X-API-Key`; validates `session_id` (`^[A-Za-z0-9_-]{1,64}$`) and clears its `MemorySaver` thread.
   - `GET /tools` — Protected by `X-API-Key`; returns a JSON list of all MCP tools and input schemas from the active MCP session.
   - `POST /chat` — Protected by `X-API-Key`; accepts `{ message, session_id?, history? }` and returns `{ response, session_id, guardrail_triggered, guardrail_category? }` after running the full guardrail + agent pipeline.
@@ -140,7 +143,7 @@ Implemented in [backend/guardrails.py](backend/guardrails.py) and wired into `PO
 - **Initialization Scripts**: `data/init_db.py` loads `data/inventory.csv`; `data/init_rag.py` chunks `data/docs/*.md` and persists embeddings to `data/vector_store.json`.
 - **Unit Test Suite** ([tests/test_guardrails.py](tests/test_guardrails.py)):
   - Run via `python -m unittest discover -s tests -v`.
-  - Covers valid retail queries, empty/overlong blocking, prompt injection blocking, PII/secret blocking (SSN, OpenAI key, Luhn credit card), off-topic blocking, context-aware LLM semantic classification (with mocked structured LLM), output sanitization, sliding-window rate limiting, and session ID validation / `MemorySaver` helper behavior.
+  - Covers valid retail queries, empty/overlong blocking, prompt injection blocking, PII/secret blocking (SSN, OpenAI key, Luhn credit card), off-topic blocking, context-aware LLM semantic classification (with mocked structured LLM), output sanitization, sliding-window rate limiting, and 12-digit session ID generation / `MemorySaver` message retrieval & cleanup helpers.
 
 ---
 
